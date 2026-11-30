@@ -26,6 +26,12 @@ export default {
   jsonReporter: { fileName: 'reports/mutation/mutation.json' },
   thresholds: { high: 90, low: 85, break: 80 },
   coverageAnalysis: 'perTest',
+  // Sized for the CI Mutation stage: an arm64 phone running a 3 GB node:22 container (Jenkinsfile, nodeSh). The vitest runner
+  // forces one worker per Stryker runner, so the initial (dry) run executes the whole unit suite serially with perTest
+  // coverage; on the phones that takes more than Stryker's default 5-minute limit, which failed builds #24 and #31.
+  // Four runners keep the full-suite reruns of the static mutants under the 3 GB cap and well inside the stage's 90 minutes.
+  dryRunTimeoutMinutes: 30,
+  concurrency: 4,
   tempDirName: '.stryker-tmp',
   cleanTempDir: true,
 };

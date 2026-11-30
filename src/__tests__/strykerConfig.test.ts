@@ -41,6 +41,15 @@ describe('stryker.config.mjs parity', () => {
     expect(compareSets(named, config.default.mutate)).toEqual([]);
   });
 
+  it('sets a 30-minute dry-run timeout and 4 test runners for the 3 GB arm64 CI container', async () => {
+    const config = (await import(pathToFileURL(configPath).href)) as {
+      default: { dryRunTimeoutMinutes?: number; concurrency?: number };
+    };
+    // Stryker's default dry-run limit (5 minutes) is shorter than the serial perTest dry run on the CI phones.
+    expect(config.default.dryRunTimeoutMinutes).toBe(30);
+    expect(config.default.concurrency).toBe(4);
+  });
+
   it('fails when one mutate entry is dropped', async () => {
     const config = (await import(pathToFileURL(configPath).href)) as { default: { mutate: string[] } };
     const named = namedModules(configText);
