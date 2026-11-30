@@ -93,6 +93,8 @@ function run(script: string, env: Record<string, string> = {}, pkgVersion = "0.2
       GH_TOKEN: "test-token",
       POLL_SECONDS: "0",
       RETRY_SECONDS: "0",
+      // each read spawns the stub and python3: the default 12 reads took a loaded arm64 agent past the 5 s per-test bound
+      IMMUTABLE_TRIES: "2",
       ...env,
     },
   });
@@ -291,6 +293,14 @@ describe("ci/release-stage.sh pre-publish steps", () => {
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain("immutable: false");
       expect(publishedProblems(r)).toEqual([]);
+      expect(count(r.calls.slice(indexOf(r.calls, publish)), releaseGet)).toBe(2); // re-read IMMUTABLE_TRIES times
+    });
+
+    it("reads immutable 12 times by default and refuses an IMMUTABLE_TRIES that is not a positive number", () => {
+      expect(REAL).toContain('IMMUTABLE_TRIES="${IMMUTABLE_TRIES:-12}"');
+      const r = run(REAL, { IMMUTABLE_TRIES: "0" });
+      expect(r.stderr).toContain("IMMUTABLE_TRIES 0 is not a positive number");
+      expect(refusalProblems(r)).toEqual([]);
     });
 
     it("a tag that does not point at the candidate sha exits non-zero and is not deleted", () => {

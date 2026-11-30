@@ -37,6 +37,7 @@
 #   DRY_RUN       true: delete the verified draft instead of publishing it (default false; required for publish)
 #   MAC_TIMEOUT_MIN  minutes to wait for the macOS run before cancelling it (default 45)
 #   POLL_SECONDS / RETRY_SECONDS  wait between status polls (default 15) / between lookups (default 5)
+#   IMMUTABLE_TRIES  reads of the published release before it must show immutable: true (default 12)
 #   GITHUB_API / GITHUB_UPLOADS   API roots (default https://api.github.com / https://uploads.github.com)
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0
@@ -68,6 +69,8 @@ DRY_RUN="${DRY_RUN:-false}"
 MAC_TIMEOUT_MIN="${MAC_TIMEOUT_MIN:-45}"
 POLL_SECONDS="${POLL_SECONDS:-15}"
 RETRY_SECONDS="${RETRY_SECONDS:-5}"
+IMMUTABLE_TRIES="${IMMUTABLE_TRIES:-12}"
+[[ "$IMMUTABLE_TRIES" =~ ^[1-9][0-9]*$ ]] || die "IMMUTABLE_TRIES $IMMUTABLE_TRIES is not a positive number"
 
 OWN_STATE=false
 if [ -z "${STATE_DIR:-}" ]; then
@@ -266,7 +269,7 @@ phase_publish() {
 
   # the immutable flag is read after the publish; GitHub seals the release a moment later
   immutable=
-  for i in $(seq 1 12); do
+  for i in $(seq 1 "$IMMUTABLE_TRIES"); do
     immutable=$(api GET "repos/$REPO/releases/$RELEASE_ID" | pyget 'd.get("immutable")') || immutable=
     [ "$immutable" = true ] && break
     sleep "$RETRY_SECONDS"
