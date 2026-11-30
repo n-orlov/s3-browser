@@ -48,6 +48,32 @@ function timeoutProblem(options: string, name: keyof typeof ORIGINAL_BOUND_MINUT
   return minutes > ORIGINAL_BOUND_MINUTES[name] ? `${name} timeout is ${minutes} minutes, above the original ${ORIGINAL_BOUND_MINUTES[name]}-minute bound` : undefined;
 }
 
+/**
+ * One problem string per property of the onAgent helper the Jenkinsfile lacks: the stage bound is a `timeout` inside
+ * `node(label)` (it starts once the executor is allocated), the queue wait has its own outer allowance, and running
+ * out of that allowance before allocation is an error that names the busy agent, not a silent stage abort.
+ */
+function onAgentProblems(jenkinsfile: string): string[] {
+  const code = codeOf(jenkinsfile);
+  const helper = blockOf(code, /^def onAgent\(String label, int minutes, Closure body\)\s*\{/m);
+  if (!helper) return ["no onAgent(String label, int minutes, Closure body) helper"];
+  const problems: string[] = [];
+  const allowance = Number(/^def queueWaitMinutes\(\)\s*\{\s*return (\d+)\s*\}/m.exec(code)?.[1]);
+  if (!(allowance > 0)) problems.push("onAgent has no queue-wait allowance (queueWaitMinutes())");
+  else if (allowance > 120) problems.push(`onAgent's queue-wait allowance is ${allowance} minutes, above 120`);
+  const outer = blockOf(helper, /\btimeout\(time: queueWaitMinutes\(\) \+ minutes, unit: 'MINUTES'\)\s*\{/);
+  const node = blockOf(outer, /\bnode\(label\)\s*\{/);
+  if (!node) problems.push("onAgent does not wait for node(label) under the queue allowance plus the stage bound");
+  const inner = blockOf(node, /\btimeout\(time: minutes, unit: 'MINUTES'\)\s*\{/);
+  if (!/^\s*body\(\)\s*$/m.test(inner)) problems.push("onAgent's stage bound does not start on the node (timeout(minutes) around body() inside node(label))");
+  if (/\bbody\(\)/.test(helper.replace(inner, ""))) problems.push("onAgent runs body() outside its stage bound");
+  if (!/\ballocated = true\b/.test(node.slice(0, node.indexOf("timeout(")))) problems.push("onAgent does not record that the executor was allocated before the stage bound starts");
+  const caught = blockOf(helper, /\bcatch \(org\.jenkinsci\.plugins\.workflow\.steps\.FlowInterruptedException e\)\s*\{/);
+  if (!/if \(!allocated\b[^\n]*\{\s*error "No executor on/.test(caught)) problems.push("onAgent does not turn a timeout in the queue into an error naming the busy agent");
+  if (!/^\s*throw e\s*$/m.test(caught)) problems.push("onAgent swallows an abort after allocation or a user abort (no rethrow)");
+  return problems;
+}
+
 /** One problem string per property of the Jenkins CI lane the Jenkinsfile lacks. */
 function laneProblems(jenkinsfile: string): string[] {
   const problems: string[] = [];
@@ -228,13 +254,26 @@ function releaseProblems(jenkinsfile: string): string[] {
   const stages = blockOf(blockOf(code, /^pipeline\s*\{/m), /\bstages\s*\{/);
   const stage = blockOf(stages, /\bstage\('Release dry-run'\)\s*\{/);
   if (!stage) return ["no Release dry-run stage"];
-  const label = /\blabel\s+'([^']*)'/.exec(blockOf(stage, /\bagent\s*\{/))?.[1];
+  // The stage takes int21h-ws (shared with other jobs) through onAgent, whose bound starts on the node: a stage `agent`
+  // with a stage `options { timeout }` would charge the queue wait to the 20 minutes (the nightly aborts of 21 and 24 Nov 2026).
+  const onAgent = /\bonAgent\('([^']*)', (\d+)\)\s*\{/.exec(stage);
+  const label = onAgent?.[1];
   if (label !== "amd64 && docker && s3-browser") {
     problems.push(`Release dry-run label is ${label ?? "unset"}, expected amd64 && docker && s3-browser`);
   }
-  if (!/\btimeout\(time: \d+, unit: 'MINUTES'\)/.test(blockOf(stage, /\boptions\s*\{/))) problems.push("Release dry-run has no stage timeout");
-  const dryRunBound = timeoutProblem(blockOf(stage, /\boptions\s*\{/), "Release dry-run");
-  if (dryRunBound) problems.push(dryRunBound);
+  if (!onAgent) problems.push("Release dry-run has no stage timeout (onAgent(label, minutes))");
+  else {
+    const dryRunBound = timeoutProblem(`timeout(time: ${onAgent[2]}, unit: 'MINUTES')`, "Release dry-run");
+    if (dryRunBound) problems.push(dryRunBound);
+  }
+  if (blockOf(stage, /\bagent\s*\{/) || /\btimeout\(/.test(blockOf(stage, /\boptions\s*\{/))) {
+    problems.push("Release dry-run's bound wraps the wait for an executor (a stage agent or a stage options timeout)");
+  }
+  const steps0 = blockOf(stage, /\bsteps\s*\{/);
+  const gateAt = steps0.search(/\bgateStage\('Release dry-run'\)/);
+  if (gateAt < 0 || (onAgent && gateAt > steps0.indexOf("onAgent("))) problems.push("Release dry-run does not name its stage for the gate before it waits for an executor");
+  if (onAgent && !/\bcheckout scm\b/.test(blockOf(stage, /\bonAgent\('[^']*', \d+\)\s*\{/))) problems.push("Release dry-run does not check out on its node");
+  problems.push(...onAgentProblems(jenkinsfile));
 
   const when = blockOf(stage, /\bwhen\s*\{/);
   if (!/\bbeforeAgent true\b/.test(when)) problems.push("Release dry-run does not decide before taking an agent (beforeAgent true)");
@@ -413,7 +452,7 @@ const RELEASE_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noX64 (electron-builder without --x64)": without(" --x64 -p never", " -p never"),
   "Jenkinsfile.noMasterCondition (without branch 'master')": without("          branch 'master'\n", ""),
   "Jenkinsfile.noSmoke (without the smoke call)": without(/ {8}sh 'S3B_SMOKE_DOCKER_ARGS[^\n]*\n/, ""),
-  "Jenkinsfile.wrongLabel (Release dry-run on arm64)": without("agent { label 'amd64 && docker && s3-browser' }", "agent { label 'arm64 && docker && s3-browser' }"),
+  "Jenkinsfile.wrongLabel (Release dry-run on arm64)": without("onAgent('amd64 && docker && s3-browser', 20)", "onAgent('arm64 && docker && s3-browser', 20)"),
   "Jenkinsfile.noPackageJson (path list without package.json)": without("    'package.json',\n", ""),
   "Jenkinsfile.workflowPath (path list names a GitHub workflow)": without("    'package.json',\n", "    'package.json',\n    '.github/workflows/macos-build.yml',\n"),
 };
@@ -514,7 +553,7 @@ describe("the Jenkinsfile is the Jenkins CI lane (repocheck)", () => {
     expect(raise("timeout(time: 21, unit: 'MINUTES')")).toContain("above the original 20-minute bound");
     expect(raise("timeout(time: 30, unit: 'MINUTES')")).toContain("above the original 20-minute bound");
     expect(raise("timeout(time: 1, unit: 'HOURS')")).toContain("Quality timeout is 60 minutes");
-    const dry = without("agent { label 'amd64 && docker && s3-browser' }\n      options { timeout(time: 20, unit: 'MINUTES') }", "agent { label 'amd64 && docker && s3-browser' }\n      options { timeout(time: 25, unit: 'MINUTES') }");
+    const dry = without("onAgent('amd64 && docker && s3-browser', 20)", "onAgent('amd64 && docker && s3-browser', 25)");
     expect(releaseProblems(dry).join("; ")).toContain("Release dry-run timeout is 25 minutes");
     const shard = without("stage('E2E shard 1/3') {\n          options { timeout(time: 20, unit: 'MINUTES') }", "stage('E2E shard 1/3') {\n          options { timeout(time: 41, unit: 'MINUTES') }");
     expect(e2eProblems(shard).join("; ")).toContain("shard 1: E2E shard timeout is 41 minutes");
@@ -637,7 +676,7 @@ describe("the Jenkinsfile runs the release dry run on the amd64 agent (repocheck
 
   it("runs on amd64 && docker && s3-browser, on master always and elsewhere when a packaging path changed", () => {
     const stage = blockOf(blockOf(blockOf(codeOf(real), /^pipeline\s*\{/m), /\bstages\s*\{/), /\bstage\('Release dry-run'\)\s*\{/);
-    expect(blockOf(stage, /\bagent\s*\{/)).toContain("label 'amd64 && docker && s3-browser'");
+    expect(stage).toContain("onAgent('amd64 && docker && s3-browser', 20)");
     const anyOf = blockOf(blockOf(stage, /\bwhen\s*\{/), /\banyOf\s*\{/);
     expect(anyOf).toContain("branch 'master'");
     expect(anyOf).toContain("env.PACKAGING_CHANGED == 'true'");
@@ -668,6 +707,56 @@ describe("the Jenkinsfile runs the release dry run on the amd64 agent (repocheck
     expect(label).toContain("label is arm64");
     expect(paths).toContain("lacks package.json");
     expect(workflow).toContain("names a GitHub workflow file");
+  });
+});
+
+// The nightly builds of 21 and 24 Nov 2026 (s3-browser/ci/master #22, #25) were aborted after 20 minutes in the queue:
+// the Release dry-run stage's `options { timeout }` also wrapped its `agent` allocation, and every executor of int21h-ws,
+// the one amd64 agent, was held by board and ralphd builds. These tests pin the cure: the stage bound starts on the node.
+const ON_AGENT_FIXTURES: Record<string, string> = {
+  "Jenkinsfile.stageAgent (Release dry-run back on a stage agent with a stage timeout)": without(
+    /( {6}steps \{\n {8}script \{\n {10}gateStage\('Release dry-run'\))/,
+    "      agent { label 'amd64 && docker && s3-browser' }\n      options { timeout(time: 20, unit: 'MINUTES') }\n$1",
+  ),
+  "Jenkinsfile.boundAroundNode (stage bound wraps node(label))": without(
+    /timeout\(time: queueWaitMinutes\(\) \+ minutes, unit: 'MINUTES'\) \{\n(\s*)node\(label\) \{/,
+    "timeout(time: minutes, unit: 'MINUTES') {\n$1node(label) {",
+  ),
+  "Jenkinsfile.noQueueError (queue timeout rethrown as a plain abort)": without(/\n\s*if \(!allocated[^\n]*\n[^\n]*\n\s*\}/, ""),
+  "Jenkinsfile.gateAfterAllocation (gate stage named on the node)": without(
+    "          gateStage('Release dry-run')\n          onAgent('amd64 && docker && s3-browser', 20) {\n",
+    "          onAgent('amd64 && docker && s3-browser', 20) {\n          gateStage('Release dry-run')\n",
+  ),
+};
+
+describe("the Jenkinsfile's stage bound on the shared amd64 agent starts once the executor is allocated (repocheck)", () => {
+  it("has no onAgent problem", () => {
+    expect(onAgentProblems(real)).toEqual([]);
+  });
+
+  it("gives Release dry-run no stage agent and no stage options timeout, and takes int21h-ws through onAgent", () => {
+    const stage = blockOf(blockOf(blockOf(codeOf(real), /^pipeline\s*\{/m), /\bstages\s*\{/), /\bstage\('Release dry-run'\)\s*\{/);
+    expect(blockOf(stage, /\bagent\s*\{/)).toBe("");
+    expect(blockOf(stage, /\boptions\s*\{/)).toBe("");
+    const steps = blockOf(stage, /\bsteps\s*\{/);
+    expect(steps.indexOf("gateStage('Release dry-run')")).toBeLessThan(steps.indexOf("onAgent("));
+    expect(blockOf(steps, /\bonAgent\('[^']*', \d+\)\s*\{/)).toContain("checkout scm");
+  });
+
+  it("bounds the queue wait separately and keeps the allowance at an hour or less", () => {
+    expect(codeOf(real)).toMatch(/^def queueWaitMinutes\(\)\s*\{\s*return 60\s*\}/m);
+  });
+
+  it.each(Object.entries(ON_AGENT_FIXTURES))("is red for %s", (_name, fixture) => {
+    expect([...releaseProblems(fixture), ...onAgentProblems(fixture)].length).toBeGreaterThan(0);
+  });
+
+  it("names the broken property in each red onAgent fixture", () => {
+    const [stageAgent, aroundNode, noError, gateLate] = Object.values(ON_AGENT_FIXTURES).map((f) => [...releaseProblems(f), ...onAgentProblems(f)].join("; "));
+    expect(stageAgent).toContain("wraps the wait for an executor");
+    expect(aroundNode).toContain("under the queue allowance");
+    expect(noError).toContain("error naming the busy agent");
+    expect(gateLate).toContain("before it waits for an executor");
   });
 });
 

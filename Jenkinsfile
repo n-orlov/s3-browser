@@ -138,6 +138,43 @@ def archiveReleaseCandidate() {
   }
 }
 
+// The minutes a stage run through onAgent may spend in the queue for an executor, on top of its own bound. A
+// declarative stage's `options { timeout }` also wraps its `agent` allocation, so a busy agent burns the stage bound
+// before the stage runs a step: the nightly builds of 21 and 24 Nov 2026 were aborted when the Release dry-run stage's
+// 20 minutes ran out waiting for an executor on int21h-ws, the one amd64 agent, which board's CI fans out over (all
+// four executors, for an hour or more) and where a ralphd build holds an executor while it waits for its lock.
+def queueWaitMinutes() {
+  return 60
+}
+
+// Runs body on a node of `label` under its own bound of `minutes`, which starts once the executor is allocated, never
+// in the queue (it covers the checkout, which the body does itself). The wait for the executor has the extra
+// allowance queueWaitMinutes(); past it the stage fails with an error that says the agent was busy, instead of being
+// aborted as a timeout of a stage that never started. An abort once the node is allocated, or a user abort, is
+// rethrown unchanged. The caller names the stage for the gate before it calls onAgent, so a stage that is still in
+// the queue is the one a failure names.
+def onAgent(String label, int minutes, Closure body) {
+  long queued = System.currentTimeMillis()
+  boolean allocated = false
+  try {
+    timeout(time: queueWaitMinutes() + minutes, unit: 'MINUTES') {
+      node(label) {
+        allocated = true
+        long waited = ((System.currentTimeMillis() - queued) / 1000L) as long
+        echo "Executor on ${env.NODE_NAME} after ${waited} s in the queue; the ${minutes}-minute stage bound starts now"
+        timeout(time: minutes, unit: 'MINUTES') {
+          body()
+        }
+      }
+    }
+  } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+    if (!allocated && System.currentTimeMillis() - queued >= queueWaitMinutes() * 60000L) {
+      error "No executor on '${label}' within ${queueWaitMinutes() + minutes} minutes: the agent was busy and the stage never started"
+    }
+    throw e
+  }
+}
+
 // One e2e shard of three, on an arm64 phone of its own. The phones are small (delta 2 executors / 7.5 GB,
 // hotel 8 GB, bravo 6 GB) and a shard wants ~3 GB for Playwright plus 1 GB for LocalStack, so the lock admits
 // one shard per agent at a time. Waiting for that lock on a node would hold an executor and serialise two
@@ -353,6 +390,8 @@ pipeline {
     // Builds the x64 AppImage and smoke-tests it headless, on the amd64 agent: the phones are arm64 and the smoke test
     // cannot run an x64 binary there. Runs on master always, elsewhere only when the change touches a packaging path
     // (PACKAGING_CHANGED, set in Quality); `beforeAgent` decides before an executor is taken. Never publishes.
+    // int21h-ws is shared with other jobs, so the stage takes it through onAgent: no stage `agent` and no stage
+    // `options { timeout }`, whose bound would include the wait for a free executor; the 20 minutes start on the node.
     stage('Release dry-run') {
       when {
         beforeAgent true
@@ -361,17 +400,20 @@ pipeline {
           expression { env.PACKAGING_CHANGED == 'true' }
         }
       }
-      agent { label 'amd64 && docker && s3-browser' }
-      options { timeout(time: 20, unit: 'MINUTES') }
       steps {
-        script { gateStage('Release dry-run') }
-        sh 'git clean -ffdxq'
-        nodeSh('npm ci --no-audit --no-fund')
-        nodeSh('npm run build')
-        // --x64 is explicit so the build does not depend on the agent's architecture. The Electron and
-        // electron-builder downloads go to the agent's npm cache directory instead of the throwaway container.
-        nodeSh('ELECTRON_CACHE=/npm-cache/electron ELECTRON_BUILDER_CACHE=/npm-cache/electron-builder npx electron-builder --linux AppImage --x64 -p never')
-        sh 'S3B_SMOKE_DOCKER_ARGS="--memory 3g" scripts/smoke-appimage.sh'
+        script {
+          gateStage('Release dry-run')
+          onAgent('amd64 && docker && s3-browser', 20) {
+            checkout scm
+            sh 'git clean -ffdxq'
+            nodeSh('npm ci --no-audit --no-fund')
+            nodeSh('npm run build')
+            // --x64 is explicit so the build does not depend on the agent's architecture. The Electron and
+            // electron-builder downloads go to the agent's npm cache directory instead of the throwaway container.
+            nodeSh('ELECTRON_CACHE=/npm-cache/electron ELECTRON_BUILDER_CACHE=/npm-cache/electron-builder npx electron-builder --linux AppImage --x64 -p never')
+            sh 'S3B_SMOKE_DOCKER_ARGS="--memory 3g" scripts/smoke-appimage.sh'
+          }
+        }
       }
     }
 
