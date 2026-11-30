@@ -83,10 +83,10 @@ function ciProblems(main: string): string[] {
   if (!/nodeSh\('npm run sbom'\)/.test(quality))
     problems.push("Quality does not run `npm run sbom`");
   const stash = /stash name: 'quality-results'[^\n]*\n[^\n]*includes: '([^']*)'/.exec(
-    blockOf(quality, /\bpost\s*\{/),
+    blockOf(quality, /\bfinally\s*\{/),
   );
   if (!/\bsbom\/\*\*/.test(stash?.[1] ?? ""))
-    problems.push("Quality post { always } does not stash sbom/**");
+    problems.push("Quality finally does not stash sbom/**");
   const pipelinePost = blockOf(
     code,
     /^ {2}post\s*\{/m,
@@ -166,10 +166,10 @@ describe("SBOM wiring", () => {
     expect(releaseProblems(real)).toEqual([]);
   });
 
-  it("fails when Quality no longer stashes the SBOM in post { always }", () => {
+  it("fails when Quality no longer stashes the SBOM in its finally", () => {
     const broken = without("main", "reports/**, sbom/**'", "reports/**'");
     expect(ciProblems(broken.main)).toContain(
-      "Quality post { always } does not stash sbom/**",
+      "Quality finally does not stash sbom/**",
     );
   });
 

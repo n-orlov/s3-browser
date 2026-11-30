@@ -48,29 +48,72 @@ function timeoutProblem(options: string, name: keyof typeof ORIGINAL_BOUND_MINUT
   return minutes > ORIGINAL_BOUND_MINUTES[name] ? `${name} timeout is ${minutes} minutes, above the original ${ORIGINAL_BOUND_MINUTES[name]}-minute bound` : undefined;
 }
 
+/** The label and bound of the first `onAgent('<label>', <minutes>) {` call in `code`, or undefined. */
+function onAgentOf(code: string): { label: string; minutes: number; body: string } | undefined {
+  const m = /\bonAgent\('([^']*)', (\d+)\)\s*\{/.exec(code);
+  return m ? { label: m[1], minutes: Number(m[2]), body: blockOf(code, /\bonAgent\('[^']*', \d+\)\s*\{/) } : undefined;
+}
+
+/** The pipeline's `stage('<name>') {` blocks, by name, at any depth (parallel children included). */
+function stagesOf(jenkinsfile: string): Array<[string, string]> {
+  const stages = blockOf(blockOf(codeOf(jenkinsfile), /^pipeline\s*\{/m), /\bstages\s*\{/);
+  return [...stages.matchAll(/\bstage\('([^']*)'\)\s*\{/g)].map((m) => [m[1], blockOf(stages, /\{/, m.index + m[0].length - 1)]);
+}
+
 /**
- * One problem string per property of the onAgent helper the Jenkinsfile lacks: the stage bound is a `timeout` inside
- * `node(label)` (it starts once the executor is allocated), the queue wait has its own outer allowance, and running
- * out of that allowance before allocation is an error that names the busy agent, not a silent stage abort.
+ * One problem string per property of the queue-bounding helpers the Jenkinsfile lacks. queueBounded(what, minutes,
+ * body) runs body(bounded) under an outer timeout of the queue allowance plus the bound; `bounded` starts the stage's
+ * own `timeout(minutes)` once the body holds its node; running out of the allowance before that is an error that
+ * names what was waited for, not a silent stage abort. onAgent(label, minutes, body) is node(label) { bounded(body) }.
  */
 function onAgentProblems(jenkinsfile: string): string[] {
   const code = codeOf(jenkinsfile);
-  const helper = blockOf(code, /^def onAgent\(String label, int minutes, Closure body\)\s*\{/m);
-  if (!helper) return ["no onAgent(String label, int minutes, Closure body) helper"];
+  const qb = blockOf(code, /^def queueBounded\(String what, int minutes, Closure body\)\s*\{/m);
+  if (!qb) return ["no queueBounded(String what, int minutes, Closure body) helper"];
   const problems: string[] = [];
   const allowance = Number(/^def queueWaitMinutes\(\)\s*\{\s*return (\d+)\s*\}/m.exec(code)?.[1]);
-  if (!(allowance > 0)) problems.push("onAgent has no queue-wait allowance (queueWaitMinutes())");
-  else if (allowance > 120) problems.push(`onAgent's queue-wait allowance is ${allowance} minutes, above 120`);
-  const outer = blockOf(helper, /\btimeout\(time: queueWaitMinutes\(\) \+ minutes, unit: 'MINUTES'\)\s*\{/);
-  const node = blockOf(outer, /\bnode\(label\)\s*\{/);
-  if (!node) problems.push("onAgent does not wait for node(label) under the queue allowance plus the stage bound");
-  const inner = blockOf(node, /\btimeout\(time: minutes, unit: 'MINUTES'\)\s*\{/);
-  if (!/^\s*body\(\)\s*$/m.test(inner)) problems.push("onAgent's stage bound does not start on the node (timeout(minutes) around body() inside node(label))");
-  if (/\bbody\(\)/.test(helper.replace(inner, ""))) problems.push("onAgent runs body() outside its stage bound");
-  if (!/\ballocated = true\b/.test(node.slice(0, node.indexOf("timeout(")))) problems.push("onAgent does not record that the executor was allocated before the stage bound starts");
-  const caught = blockOf(helper, /\bcatch \(org\.jenkinsci\.plugins\.workflow\.steps\.FlowInterruptedException e\)\s*\{/);
-  if (!/if \(!allocated\b[^\n]*\{\s*error "No executor on/.test(caught)) problems.push("onAgent does not turn a timeout in the queue into an error naming the busy agent");
-  if (!/^\s*throw e\s*$/m.test(caught)) problems.push("onAgent swallows an abort after allocation or a user abort (no rethrow)");
+  if (!(allowance > 0)) problems.push("queueBounded has no queue-wait allowance (queueWaitMinutes())");
+  else if (allowance > 120) problems.push(`the queue-wait allowance is ${allowance} minutes, above 120`);
+  const bounded = blockOf(qb, /\bClosure bounded = \{(?= Closure work ->)/);
+  const inner = blockOf(bounded, /\btimeout\(time: minutes, unit: 'MINUTES'\)\s*\{/);
+  if (!/^\s*work\(\)\s*$/m.test(inner)) problems.push("the stage bound is not a timeout(minutes) around the work that bounded runs");
+  if (!/\bstate\.started = true\b/.test(bounded.slice(0, Math.max(0, bounded.indexOf("timeout("))))) problems.push("bounded does not record that the stage started before its bound starts");
+  const outer = blockOf(qb, /\btimeout\(time: queueWaitMinutes\(\) \+ minutes, unit: 'MINUTES'\)\s*\{/);
+  if (!/^\s*body\(bounded\)\s*$/m.test(outer)) problems.push("queueBounded does not wait under the queue allowance plus the stage bound (body(bounded))");
+  const caught = blockOf(qb, /\bcatch \(org\.jenkinsci\.plugins\.workflow\.steps\.FlowInterruptedException e\)\s*\{/);
+  if (!/if \(!state\.started\b[^\n]*\{\s*error "No /.test(caught)) problems.push("queueBounded does not turn a timeout in the queue into an error naming the busy agent");
+  if (!/^\s*throw e\s*$/m.test(caught)) problems.push("queueBounded swallows an abort after the stage started or a user abort (no rethrow)");
+  const oa = blockOf(code, /^def onAgent\(String label, int minutes, Closure body\)\s*\{/m);
+  const oaQueue = blockOf(oa, /\bqueueBounded\([^\n]*, minutes\) \{(?= bounded ->)/);
+  if (!/^\s*bounded\(body\)\s*$/m.test(blockOf(oaQueue, /\bnode\(label\)\s*\{/))) problems.push("onAgent does not run body under bounded inside node(label) inside queueBounded");
+  return problems;
+}
+
+/** The shard helper `name` waits for its phone under queueBounded and starts its bound inside the per-node lock. */
+function shardBoundProblems(jenkinsfile: string, name: string, bound: keyof typeof ORIGINAL_BOUND_MINUTES | "Soak shard", script: RegExp): string[] {
+  const body = blockOf(codeOf(jenkinsfile), new RegExp(`^def ${name}\\(int index\\)\\s*\\{`, "m"));
+  const problems: string[] = [];
+  const qm = /\bqueueBounded\([^\n]*, (\d+)\) \{ bounded ->/.exec(body);
+  if (!qm) return [`${name} has no stage timeout (queueBounded(what, minutes) around its node loop)`];
+  if (bound !== "Soak shard") {
+    const p = timeoutProblem(`timeout(time: ${qm[1]}, unit: 'MINUTES')`, bound);
+    if (p) problems.push(p);
+  } else if (Number(qm[1]) > 60) problems.push(`Soak shard timeout is ${qm[1]} minutes, above 60`);
+  const queue = blockOf(body, /\bqueueBounded\([^\n]*\) \{(?= bounded ->)/);
+  const locked = blockOf(blockOf(queue, /\bnode\("[^"]*"\)\s*\{/), /\block\([^\n]*\)\s*\{/);
+  const work = blockOf(locked, /\bbounded\s*\{/);
+  if (!script.test(work) || !/\bcheckout scm\b/.test(work)) problems.push(`${name}'s bound does not start inside the per-node lock (bounded { checkout; script })`);
+  if (/\bgateStage\(/.test(queue) || body.search(/\bgateStage\(/) > body.search(/\bqueueBounded\(/)) problems.push(`${name} does not name its stage for the gate before it waits for a phone`);
+  return problems;
+}
+
+/** No stage counts the wait for an agent against its bound: no stage `agent`, no stage `options { timeout }`. */
+function queueProblems(jenkinsfile: string): string[] {
+  const problems: string[] = [];
+  for (const [name, stage] of stagesOf(jenkinsfile)) {
+    if (/\bagent\s*\{/.test(stage.replace(/\bstage\('[^']*'\)\s*\{[\s\S]*$/, ""))) problems.push(`stage ${name} takes a stage agent, whose wait its bound counts`);
+    if (/\boptions\s*\{[^}]*\btimeout\(/.test(stage.replace(/\bstage\('[^']*'\)\s*\{[\s\S]*$/, ""))) problems.push(`stage ${name} has a stage options timeout, which counts the wait for an agent`);
+  }
   return problems;
 }
 
@@ -105,15 +148,16 @@ function laneProblems(jenkinsfile: string): string[] {
   }
   if (stagesStart < 0) problems.push("no stages block");
 
-  const agent = blockOf(quality, /\bagent\s*\{/);
-  const label = /\blabel\s+'([^']*)'/.exec(agent)?.[1];
-  if (label !== "arm64 && docker && s3-browser") {
-    problems.push(`Quality label is ${label ?? "unset"}, expected arm64 && docker && s3-browser`);
+  // Quality takes its phone through onAgent: the 20-minute bound starts on the node, never in the queue.
+  const onAgent = onAgentOf(quality);
+  if (onAgent?.label !== "arm64 && docker && s3-browser") {
+    problems.push(`Quality label is ${onAgent?.label ?? "unset"}, expected arm64 && docker && s3-browser`);
   }
-  const stageOptions = blockOf(quality, /\boptions\s*\{/);
-  if (!/\btimeout\(time: \d+, unit: 'MINUTES'\)/.test(stageOptions)) problems.push("Quality has no stage timeout");
-  const qualityBound = timeoutProblem(stageOptions, "Quality");
-  if (qualityBound) problems.push(qualityBound);
+  if (!onAgent) problems.push("Quality has no stage timeout (onAgent(label, minutes))");
+  else {
+    const qualityBound = timeoutProblem(`timeout(time: ${onAgent.minutes}, unit: 'MINUTES')`, "Quality");
+    if (qualityBound) problems.push(qualityBound);
+  }
   if (!/\bsh 'git clean -ffdxq'/.test(quality)) problems.push("Quality does not reset with git clean -ffdxq");
 
   // Every Node step goes through nodeSh, which runs a node:22 container with a memory cap.
@@ -189,7 +233,9 @@ function gateProblems(jenkinsfile: string): string[] {
     problems.push("a gate sha is resolved after a checkout that did not start with beginCheckout");
   }
   const quality = blockOf(code, /\bstage\('Quality'\)\s*\{/);
-  if (!/skipDefaultCheckout\(true\)/.test(quality)) problems.push("the Quality stage takes the default checkout, which bypasses beginCheckout");
+  // A stage `agent` checks out before the steps run, unless skipDefaultCheckout(true); onAgent takes no default checkout.
+  if (blockOf(quality, /\bagent\s*\{/) && !/skipDefaultCheckout\(true\)/.test(quality)) problems.push("the Quality stage takes the default checkout, which bypasses beginCheckout");
+  if (/^\s*checkout scm\s*$/m.test(quality)) problems.push("the Quality stage takes the default checkout, which bypasses beginCheckout (a bare checkout scm)");
   if (quality.indexOf("beginCheckout()") < 0 || quality.indexOf("beginCheckout()") > quality.indexOf("gateSha()")) {
     problems.push("the Quality stage resolves the gate sha before beginCheckout");
   }
@@ -209,9 +255,8 @@ function e2eProblems(jenkinsfile: string): string[] {
   if (shards.length !== 3) problems.push(`E2E has ${shards.length} shards, expected 3`);
   shards.forEach((shard, n) => {
     if (!new RegExp(`\\be2eShard\\(${n + 1}\\)`).test(shard)) problems.push(`shard ${n + 1} does not call e2eShard(${n + 1})`);
-    if (!/\btimeout\(time: \d+, unit: 'MINUTES'\)/.test(blockOf(shard, /\boptions\s*\{/))) problems.push(`shard ${n + 1} has no stage timeout`);
-    const shardBound = timeoutProblem(blockOf(shard, /\boptions\s*\{/), "E2E shard");
-    if (shardBound) problems.push(`shard ${n + 1}: ${shardBound}`);
+    // The shard's bound lives in e2eShard (queueBounded), where it starts once the phone and its lock are held.
+    if (/\btimeout\(/.test(blockOf(shard, /\boptions\s*\{/))) problems.push(`shard ${n + 1} has a stage options timeout, which counts the wait for a phone`);
     const post = blockOf(shard, /\bpost\s*\{/);
     for (const cond of ["aborted", "cleanup"]) {
       if (!new RegExp(`\\be2eShardCleanup\\(${n + 1}\\)`).test(blockOf(post, new RegExp(`\\b${cond}\\s*\\{`)))) {
@@ -227,6 +272,7 @@ function e2eProblems(jenkinsfile: string): string[] {
   const locked = blockOf(nodeBody, /\block\(resource: "s3b-e2e-\$\{env\.NODE_NAME\}"(, skipIfLocked: true)?\)\s*\{/);
   if (!locked) problems.push("the shard body is not inside lock(resource: \"s3b-e2e-${env.NODE_NAME}\")");
   if (!/scripts\/e2e-docker\.sh --shard=\$\{index\}\/3/.test(locked)) problems.push("the lock does not wrap scripts/e2e-docker.sh --shard=<i>/3");
+  problems.push(...shardBoundProblems(jenkinsfile, "e2eShard", "E2E shard", /scripts\/e2e-docker\.sh --shard=\$\{index\}\/3/));
   if (!/\bgateStage\('E2E'\)/.test(body)) problems.push("the shard does not name its stage for the gate");
   const cleanup = blockOf(code, /^def e2eShardCleanup\(int index\)\s*\{/m);
   if (!/docker rm -fv\b/.test(cleanup)) problems.push("the cleanup does not remove containers with their volumes (docker rm -fv)");
@@ -351,8 +397,9 @@ function reportProblems(jenkinsfile: string): string[] {
   }
   // What the reports are built from is stashed on every outcome.
   const stages = blockOf(blockOf(code, /^pipeline\s*\{/m), /\bstages\s*\{/);
-  const qualityAlways = blockOf(blockOf(blockOf(stages, /\bstage\('Quality'\)\s*\{/), /\bpost\s*\{/), /\balways\s*\{/);
-  if (!/stash name: 'quality-results'/.test(qualityAlways)) problems.push("Quality does not stash its results in post { always }");
+  // Quality stashes in a finally on its node (onAgent's body), so a red run still leaves its results.
+  const qualityFinally = blockOf(blockOf(stages, /\bstage\('Quality'\)\s*\{/), /\bfinally\s*\{/);
+  if (!/stash name: 'quality-results'/.test(qualityFinally)) problems.push("Quality does not stash its results in a finally");
   const shard = blockOf(code, /^def e2eShard\(int index\)\s*\{/m);
   if (!/\bfinally\s*\{[^}]*stash name: "e2e-results-\$\{index\}"/.test(shard)) problems.push("an e2e shard does not stash its results in a finally");
   return problems;
@@ -435,8 +482,8 @@ GATE_FIXTURES["Jenkinsfile.firstParent (gateSha takes HEAD^1 of any merge)"] = w
   `script: 'if git rev-parse -q --verify HEAD^2 >/dev/null; then git rev-parse HEAD^1; else git rev-parse HEAD; fi'`,
 );
 
-GATE_FIXTURES["Jenkinsfile.defaultCheckout (Quality takes the default checkout)"] = without("; skipDefaultCheckout(true)", "");
-GATE_FIXTURES["Jenkinsfile.noBegin (Quality skips beginCheckout)"] = without("          beginCheckout()\n          env.GATE_SHA = gateSha()", "          env.GATE_SHA = gateSha()");
+GATE_FIXTURES["Jenkinsfile.defaultCheckout (Quality takes the default checkout)"] = without("    stage('Quality') {\n      steps {", "    stage('Quality') {\n      agent { label 'arm64 && docker && s3-browser' }\n      steps {");
+GATE_FIXTURES["Jenkinsfile.noBegin (Quality skips beginCheckout)"] = without("              beginCheckout()\n              env.GATE_SHA = gateSha()", "              env.GATE_SHA = gateSha()");
 GATE_FIXTURES["Jenkinsfile.noReset (beginCheckout keeps earlier builds' reflog)"] = without(/ {4}rm -f "\$\(git rev-parse --git-path logs\/HEAD\)"\n/, "");
 GATE_FIXTURES["Jenkinsfile.noBoundary (beginCheckout records no boundary)"] = without(/ {4}echo "\$boundary" > "\$\(git rev-parse --git-path gate-sha-boundary\)"\n/, "");
 GATE_FIXTURES["Jenkinsfile.bareCheckout (finishGate checks out without beginCheckout)"] = without("      beginCheckout()\n      env.GATE_SHA = gateSha()\n    }\n    postGate", "      checkout scm\n      env.GATE_SHA = gateSha()\n    }\n    postGate");
@@ -494,7 +541,7 @@ describe("the Jenkinsfile is the Jenkins CI lane (repocheck)", () => {
 
   it("runs Quality on arm64 && docker && s3-browser in a memory-capped node:22 container", () => {
     const quality = blockOf(blockOf(blockOf(codeOf(real), /^pipeline\s*\{/m), /\bstages\s*\{/), /\bstage\('Quality'\)\s*\{/);
-    expect(quality).toContain("label 'arm64 && docker && s3-browser'");
+    expect(quality).toContain("onAgent('arm64 && docker && s3-browser', 20)");
     const helper = blockOf(codeOf(real), /^def nodeSh\(String cmd\)\s*\{/m);
     expect(helper).toMatch(/--memory 3g\b/);
     expect(helper).toMatch(/\bnode:22\b/);
@@ -532,31 +579,28 @@ describe("the Jenkinsfile is the Jenkins CI lane (repocheck)", () => {
   });
 
   it("is red for a copy with the wrong label, no reset or no stage timeout", () => {
-    expect(laneProblems(without("label 'arm64 && docker && s3-browser'", "label 'linux'")).join()).toContain("Quality label");
-    expect(laneProblems(without("        sh 'git clean -ffdxq'\n        // ratchet", "        echo skip\n        // ratchet")).join()).toContain("git clean");
-    expect(laneProblems(without("options { timeout(time: 20, unit: 'MINUTES'); skipDefaultCheckout(true) }\n      steps {\n        script {\n          gateStage('Quality')", "steps {\n        script {\n          gateStage('Quality')")).join()).toContain("stage timeout");
+    expect(laneProblems(without("gateStage('Quality')\n          // 20 minutes is the original quality job's bound; it is never raised (repocheckCiLane asserts it).\n          onAgent('arm64 && docker && s3-browser', 20)", "gateStage('Quality')\n          onAgent('linux', 20)")).join()).toContain("Quality label");
+    expect(laneProblems(without("              sh 'git clean -ffdxq'\n              // ratchet", "              echo skip\n              // ratchet")).join()).toContain("git clean");
+    expect(laneProblems(without(/onAgent\('arm64 && docker && s3-browser', 20\) \{(?=\n {12}try \{\n {14}beginCheckout)/, "node('arm64 && docker && s3-browser') {")).join()).toContain("stage timeout");
   });
 
   it("keeps Quality's timeout at or below the original 20-minute quality-job bound, with no retry or threshold loosened", () => {
     const quality = blockOf(blockOf(blockOf(codeOf(real), /^pipeline\s*\{/m), /\bstages\s*\{/), /\bstage\('Quality'\)\s*\{/);
-    const minutes = Number(/\btimeout\(time: (\d+), unit: 'MINUTES'\)/.exec(blockOf(quality, /\boptions\s*\{/))?.[1]);
+    const minutes = onAgentOf(quality)?.minutes ?? 0;
     expect(minutes).toBeGreaterThan(0);
     expect(minutes).toBeLessThanOrEqual(20);
     expect(quality).not.toMatch(/\bretry\s*\(/);
     expect(laneProblems(real).filter((p) => p.includes("timeout"))).toEqual([]);
   });
 
-  it("is red when a stage timeout is raised above its original bound (Quality, Release dry-run, an e2e shard, a longer unit)", () => {
-    const quality = "options { timeout(time: 20, unit: 'MINUTES'); skipDefaultCheckout(true) }\n      steps {\n        script {\n          gateStage('Quality')";
-    expect(real).toContain(quality);
-    const raise = (to: string) => laneProblems(without(quality, quality.replace("timeout(time: 20, unit: 'MINUTES')", to))).join("; ");
-    expect(raise("timeout(time: 21, unit: 'MINUTES')")).toContain("above the original 20-minute bound");
-    expect(raise("timeout(time: 30, unit: 'MINUTES')")).toContain("above the original 20-minute bound");
-    expect(raise("timeout(time: 1, unit: 'HOURS')")).toContain("Quality timeout is 60 minutes");
+  it("is red when a stage timeout is raised above its original bound (Quality, Release dry-run, an e2e shard)", () => {
+    const raise = (to: number) => laneProblems(without(/onAgent\('arm64 && docker && s3-browser', 20\)(?= \{\n {12}try \{\n {14}beginCheckout)/, `onAgent('arm64 && docker && s3-browser', ${to})`)).join("; ");
+    expect(raise(21)).toContain("above the original 20-minute bound");
+    expect(raise(60)).toContain("Quality timeout is 60 minutes");
     const dry = without("onAgent('amd64 && docker && s3-browser', 20)", "onAgent('amd64 && docker && s3-browser', 25)");
     expect(releaseProblems(dry).join("; ")).toContain("Release dry-run timeout is 25 minutes");
-    const shard = without("stage('E2E shard 1/3') {\n          options { timeout(time: 20, unit: 'MINUTES') }", "stage('E2E shard 1/3') {\n          options { timeout(time: 41, unit: 'MINUTES') }");
-    expect(e2eProblems(shard).join("; ")).toContain("shard 1: E2E shard timeout is 41 minutes");
+    const shard = without("queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20)", "queueBounded('free arm64 phone for E2E shard ' + index + '/3', 41)");
+    expect(e2eProblems(shard).join("; ")).toContain("E2E shard timeout is 41 minutes");
   });
 });
 
@@ -609,7 +653,9 @@ describe("the Jenkinsfile posts the jenkins/gate commit status (repocheck)", () 
     const begin = blockOf(text, /^def beginCheckout\(\)\s*\{/m);
     expect(begin).toContain('rm -f "$(git rev-parse --git-path logs/HEAD)"');
     expect(begin).toContain("gate-sha-boundary");
-    expect(blockOf(text, /\bstage\('Quality'\)\s*\{/)).toContain("skipDefaultCheckout(true)");
+    // Quality has no stage agent (so no default checkout): onAgent's body starts with beginCheckout.
+    expect(blockOf(text, /\bstage\('Quality'\)\s*\{/)).not.toMatch(/\bagent\s*\{/);
+    expect(onAgentOf(blockOf(text, /\bstage\('Quality'\)\s*\{/))?.body).toMatch(/^\s*try \{\s*beginCheckout\(\)/);
     expect(blockOf(text, /^def finishGate\(/m)).toContain("beginCheckout()");
     expect(blockOf(text, /^def archiveReleaseCandidate\(/m)).toContain("beginCheckout()");
   });
@@ -712,26 +758,57 @@ describe("the Jenkinsfile runs the release dry run on the amd64 agent (repocheck
 
 // The nightly builds of 21 and 24 Nov 2026 (s3-browser/ci/master #22, #25) were aborted after 20 minutes in the queue:
 // the Release dry-run stage's `options { timeout }` also wrapped its `agent` allocation, and every executor of int21h-ws,
-// the one amd64 agent, was held by board and ralphd builds. These tests pin the cure: the stage bound starts on the node.
+// the one amd64 agent, was held by board and ralphd builds. PR-45 #1 was aborted the same way by an E2E shard's 20
+// minutes running out while it waited for hotel. These tests pin the cure: every stage's bound starts on its node.
 const ON_AGENT_FIXTURES: Record<string, string> = {
   "Jenkinsfile.stageAgent (Release dry-run back on a stage agent with a stage timeout)": without(
     /( {6}steps \{\n {8}script \{\n {10}gateStage\('Release dry-run'\))/,
     "      agent { label 'amd64 && docker && s3-browser' }\n      options { timeout(time: 20, unit: 'MINUTES') }\n$1",
   ),
-  "Jenkinsfile.boundAroundNode (stage bound wraps node(label))": without(
-    /timeout\(time: queueWaitMinutes\(\) \+ minutes, unit: 'MINUTES'\) \{\n(\s*)node\(label\) \{/,
-    "timeout(time: minutes, unit: 'MINUTES') {\n$1node(label) {",
+  "Jenkinsfile.boundAroundQueue (body waits under the stage bound alone)": without(
+    "timeout(time: queueWaitMinutes() + minutes, unit: 'MINUTES') {\n      body(bounded)",
+    "timeout(time: minutes, unit: 'MINUTES') {\n      body(bounded)",
   ),
-  "Jenkinsfile.noQueueError (queue timeout rethrown as a plain abort)": without(/\n\s*if \(!allocated[^\n]*\n[^\n]*\n\s*\}/, ""),
+  "Jenkinsfile.noQueueError (queue timeout rethrown as a plain abort)": without(/\n\s*if \(!state\.started[^\n]*\n[^\n]*\n\s*\}/, ""),
   "Jenkinsfile.gateAfterAllocation (gate stage named on the node)": without(
     "          gateStage('Release dry-run')\n          onAgent('amd64 && docker && s3-browser', 20) {\n",
     "          onAgent('amd64 && docker && s3-browser', 20) {\n          gateStage('Release dry-run')\n",
   ),
+  "Jenkinsfile.shardStageTimeout (E2E shard 1/3 back on a stage options timeout)": without(
+    "        stage('E2E shard 1/3') {\n",
+    "        stage('E2E shard 1/3') {\n          options { timeout(time: 20, unit: 'MINUTES') }\n",
+  ),
+  "Jenkinsfile.shardBoundOutsideLock (e2eShard runs its script outside bounded)": without(
+    /( {10}env\."E2E_NODE_\$\{index\}" = env\.NODE_NAME\n {10})bounded \{(\n {12}checkout scm\n {12}sh 'git clean -ffdxq'\n {12}try \{\n {14}sh "CI=1 scripts\/e2e-docker\.sh --shard)/,
+    "$1if (true) {$2",
+  ),
+  "Jenkinsfile.mutationStageAgent (Mutation back on a stage agent with a stage timeout)": without(
+    /( {6}steps \{\n {8}script \{\n {10}gateStage\('Mutation'\))/,
+    "      agent { label 'arm64 && docker && s3-browser' }\n      options { timeout(time: 90, unit: 'MINUTES') }\n$1",
+  ),
 };
 
-describe("the Jenkinsfile's stage bound on the shared amd64 agent starts once the executor is allocated (repocheck)", () => {
-  it("has no onAgent problem", () => {
+/** Every problem of the queue-bounding fixtures, from each check that reads them. */
+function allQueueProblems(f: string): string[] {
+  return [...releaseProblems(f), ...onAgentProblems(f), ...queueProblems(f), ...e2eProblems(f)];
+}
+
+describe("the Jenkinsfile's stage bounds start once the executor is allocated, never in the queue (repocheck)", () => {
+  it("has no onAgent, queue or shard-bound problem", () => {
     expect(onAgentProblems(real)).toEqual([]);
+    expect(queueProblems(real)).toEqual([]);
+    expect(shardBoundProblems(real, "e2eShard", "E2E shard", /scripts\/e2e-docker\.sh --shard=\$\{index\}\/3/)).toEqual([]);
+    expect(shardBoundProblems(real, "soakShard", "Soak shard", /scripts\/e2e-docker\.sh --repeat-each=3 --shard=\$\{index\}\/3/)).toEqual([]);
+  });
+
+  it("gives no stage a stage agent or a stage options timeout, and takes every node through onAgent or queueBounded", () => {
+    const names = stagesOf(real).map(([n]) => n);
+    expect(names).toEqual(expect.arrayContaining(["Quality", "E2E shard 1/3", "Release dry-run", "Soak shard 3/3", "Stability", "Trivy fresh DB", "Mutation"]));
+    const bounds = Object.fromEntries(stagesOf(real).map(([n, s]) => [n, onAgentOf(s)?.minutes]));
+    expect(bounds).toMatchObject({ Quality: 20, "Release dry-run": 20, Stability: 45, "Trivy fresh DB": 20, Mutation: 90 });
+    const code = codeOf(real);
+    expect(blockOf(code, /^def e2eShard\(int index\)\s*\{/m)).toContain("queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20)");
+    expect(blockOf(code, /^def soakShard\(int index\)\s*\{/m)).toContain("queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60)");
   });
 
   it("gives Release dry-run no stage agent and no stage options timeout, and takes int21h-ws through onAgent", () => {
@@ -748,15 +825,19 @@ describe("the Jenkinsfile's stage bound on the shared amd64 agent starts once th
   });
 
   it.each(Object.entries(ON_AGENT_FIXTURES))("is red for %s", (_name, fixture) => {
-    expect([...releaseProblems(fixture), ...onAgentProblems(fixture)].length).toBeGreaterThan(0);
+    expect(allQueueProblems(fixture).length).toBeGreaterThan(0);
   });
 
-  it("names the broken property in each red onAgent fixture", () => {
-    const [stageAgent, aroundNode, noError, gateLate] = Object.values(ON_AGENT_FIXTURES).map((f) => [...releaseProblems(f), ...onAgentProblems(f)].join("; "));
+  it("names the broken property in each red queue-bounding fixture", () => {
+    const [stageAgent, aroundQueue, noError, gateLate, shardOptions, shardOutside, mutation] = Object.values(ON_AGENT_FIXTURES).map((f) => allQueueProblems(f).join("; "));
     expect(stageAgent).toContain("wraps the wait for an executor");
-    expect(aroundNode).toContain("under the queue allowance");
+    expect(stageAgent).toContain("stage Release dry-run takes a stage agent");
+    expect(aroundQueue).toContain("under the queue allowance");
     expect(noError).toContain("error naming the busy agent");
     expect(gateLate).toContain("before it waits for an executor");
+    expect(shardOptions).toContain("stage E2E shard 1/3 has a stage options timeout");
+    expect(shardOutside).toContain("e2eShard's bound does not start inside the per-node lock");
+    expect(mutation).toContain("stage Mutation has a stage options timeout");
   });
 });
 

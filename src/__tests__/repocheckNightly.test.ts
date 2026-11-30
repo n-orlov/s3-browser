@@ -41,9 +41,12 @@ function mutationProblems(jenkinsfile: string): string[] {
   const stage = blockOf(blockOf(pipeline, /\bstages\s*\{/), /\bstage\('Mutation'\)\s*\{/);
   if (!stage) return ["no Mutation stage"];
 
-  const label = /\blabel\s+'([^']*)'/.exec(blockOf(stage, /\bagent\s*\{/))?.[1];
+  // The node comes through onAgent(label, minutes), whose bound starts once the executor is allocated.
+  const agent = /\bonAgent\('([^']*)', (\d+)\)\s*\{/.exec(stage);
+  const label = agent?.[1];
   if (label !== "arm64 && docker && s3-browser") problems.push(`Mutation label is ${label ?? "unset"}, expected arm64 && docker && s3-browser`);
-  if (!/\btimeout\(time: \d+, unit: 'MINUTES'\)/.test(blockOf(stage, /\boptions\s*\{/))) problems.push("Mutation has no stage timeout");
+  if (!agent || Number(agent[2]) <= 0) problems.push("Mutation has no stage timeout (onAgent(label, minutes))");
+  if (/\bagent\s*\{/.test(stage) || /\boptions\s*\{[^}]*\btimeout\(/.test(stage)) problems.push("Mutation's bound counts the wait for an executor (stage agent or options timeout)");
 
   const when = blockOf(stage, /\bwhen\s*\{/);
   if (!/\bbeforeAgent true\b/.test(when)) problems.push("Mutation does not decide before taking an agent (beforeAgent true)");
@@ -58,7 +61,8 @@ function mutationProblems(jenkinsfile: string): string[] {
   if (!/\bnodeSh\('npm run mutation'\)/.test(steps)) problems.push("Mutation does not run npm run mutation through nodeSh (memory-capped container)");
   if (!/\bgateStage\('Mutation'\)/.test(steps)) problems.push("Mutation does not call gateStage first");
 
-  const always = blockOf(blockOf(stage, /\bpost\s*\{/), /\balways\s*\{/);
+  // The report and the stash run in a finally on the node, so a red run still leaves them.
+  const always = blockOf(steps, /\bfinally\s*\{/);
   if (!/publishHTML\(\[reportName: 'Mutation', reportDir: 'reports\/mutation', reportFiles: 'mutation\.html'/.test(always)) {
     problems.push("Mutation does not publish reports/mutation/mutation.html as an HTML report");
   }
@@ -83,13 +87,13 @@ const MUTATION_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noNightlyGuard (without isNightly())": without(/ {10}expression \{ isNightly\(\) \}\n/, ""),
   "Jenkinsfile.noMondayGuard (without the Monday expression)": without(/ {12}expression \{ env\.BUILD_DAY == '1' \}\n/, ""),
   "Jenkinsfile.noExtendedGuard (without the EXTENDED expression)": without(/ {12}expression \{ params\.EXTENDED == true \}\n/, ""),
-  "Jenkinsfile.noHtmlPublish (without publishHTML)": without(/ {10}publishHTML\(\[reportName: 'Mutation'[^\n]*\n[^\n]*\n/, ""),
-  "Jenkinsfile.noStash (without the stash for the badge)": without(/ {10}stash name: 'mutation-results'[^\n]*\n/, ""),
+  "Jenkinsfile.noHtmlPublish (without publishHTML)": without(/ {14}publishHTML\(\[reportName: 'Mutation'[^\n]*\n[^\n]*\n/, ""),
+  "Jenkinsfile.noStash (without the stash for the badge)": without(/ {14}stash name: 'mutation-results'[^\n]*\n/, ""),
   "Jenkinsfile.noUnstash (badge never fed the stash)": without("'mutation-results': '.',", ""),
   "Jenkinsfile.noBadgeSet (badge declared but never set)": without(/ {16}badges\[line\.substring\(0, eq\)\]\.setStatus[^\n]*\n {16}badges\[line\.substring\(0, eq\)\]\.setColor[^\n]*\n/, ""),
   "Jenkinsfile.noMemoryCap (npm run mutation outside nodeSh)": without("nodeSh('npm run mutation')", "sh 'npm run mutation'"),
-  "Jenkinsfile.wrongLabel (Mutation on amd64)": without(/(stage\('Mutation'\)[\s\S]*?agent \{ label ')arm64( && docker && s3-browser' \})/, "$1amd64$2"),
-  "Jenkinsfile.noBuildDay (Quality never records the weekday)": without(/ {8}script \{ env\.BUILD_DAY = [^\n]*\n/, ""),
+  "Jenkinsfile.wrongLabel (Mutation on amd64)": without(/(gateStage\('Mutation'\)\n\s*onAgent\(')arm64/, "$1amd64"),
+  "Jenkinsfile.noBuildDay (Quality never records the weekday)": without(/ {14}env\.BUILD_DAY = [^\n]*\n/, ""),
 };
 
 describe("the Jenkinsfile's weekly Mutation stage (repocheck)", () => {
@@ -174,9 +178,12 @@ function nightlyProblems(jenkinsfile: string): string[] {
     }
     if (!/expression\s*\{\s*isNightly\(\)\s*\}/.test(blockOf(stage, /\bwhen\s*\{/))) problems.push(`${name} is not guarded by the nightly condition (isNightly())`);
     if (name !== "Soak") {
-      const label = /\blabel\s+'([^']*)'/.exec(blockOf(stage, /\bagent\s*\{/))?.[1];
-      if (label !== NIGHTLY_LABEL) problems.push(`${name} label is ${label ?? "unset"}, expected ${NIGHTLY_LABEL}`);
+      const agent = /\bonAgent\('([^']*)', (\d+)\)\s*\{/.exec(stage);
+      if (agent?.[1] !== NIGHTLY_LABEL) problems.push(`${name} label is ${agent?.[1] ?? "unset"}, expected ${NIGHTLY_LABEL}`);
+      if (!agent || Number(agent[2]) <= 0) problems.push(`${name} has no stage timeout (onAgent(label, minutes))`);
     }
+    // A stage agent or a stage options timeout would count the wait for an executor against the bound.
+    if (/\bagent\s*\{/.test(stage) || /\boptions\s*\{[^}]*\btimeout\(/.test(stage)) problems.push(`${name}'s bound counts the wait for an executor (stage agent or options timeout)`);
   }
 
   // Soak: three parallel shards, each one soakShard(i) with its own timeout.
@@ -186,11 +193,15 @@ function nightlyProblems(jenkinsfile: string): string[] {
   for (const i of [1, 2, 3]) {
     const shard = blockOf(soak, new RegExp(`\\bstage\\('Soak shard ${i}/3'\\)\\s*\\{`));
     if (!new RegExp(`\\bsoakShard\\(${i}\\)`).test(shard)) problems.push(`Soak shard ${i} does not call soakShard(${i})`);
-    if (!/\btimeout\(time: \d+, unit: 'MINUTES'\)/.test(blockOf(shard, /\boptions\s*\{/))) problems.push(`Soak shard ${i} has no stage timeout`);
+    if (/\boptions\s*\{[^}]*\btimeout\(/.test(shard)) problems.push(`Soak shard ${i} has a stage options timeout, which counts the wait for a phone`);
     if (!new RegExp(`\\be2eShardCleanup\\(${i}\\)`).test(blockOf(shard, /\bpost\s*\{/))) problems.push(`Soak shard ${i} does not clean up its containers in post`);
   }
   const body = blockOf(code, /^def soakShard\(int index\)\s*\{/m);
   if (!body) problems.push("no soakShard helper");
+  // The 60-minute bound starts inside the per-node lock (queueBounded's `bounded`), never in the queue.
+  const soakBound = Number(/\bqueueBounded\('[^']*' \+ index \+ '[^']*', (\d+)\)\s*\{\s*bounded ->/.exec(body)?.[1] ?? 0);
+  if (soakBound <= 0) problems.push("the soak shard has no stage timeout (queueBounded(what, minutes))");
+  else if (soakBound > 60) problems.push(`the soak shard timeout is ${soakBound} minutes, above 60`);
   const nodeLabel = /\bnode\("([^"$]*)\$\{exclude\}"\)/.exec(body)?.[1];
   if (nodeLabel !== NIGHTLY_LABEL) problems.push(`the soak shard node label is ${nodeLabel ?? "unset"}, expected ${NIGHTLY_LABEL}`);
   const locked = blockOf(body, /\block\(resource: "s3b-e2e-\$\{env\.NODE_NAME\}"(, skipIfLocked: true)?\)\s*\{/);
@@ -245,8 +256,11 @@ const NIGHTLY_FIXTURES: Record<string, string> = {
   "Jenkinsfile.stabilityTwoRuns (two stability runs)": without("run <= 3; run++", "run <= 2; run++"),
   "Jenkinsfile.stabilityNotClean (stability runs without git clean)": without("sh 'git clean -ffdxq -e stability-out'\n", ""),
   "Jenkinsfile.stabilityNoMarker (stability never marks flaky tests)": without(/ci\/mark-flaky\.mjs --junit reports\/stability-junit\.xml/, "true --junit reports/stability-junit.xml"),
-  "Jenkinsfile.stabilityAmd64 (stability on amd64)": without(/(stage\('Stability'\)[\s\S]*?agent \{ label ')arm64/, "$1amd64"),
-  "Jenkinsfile.trivyCached (Trivy without --fresh)": without("ci/trivy.sh --fresh'\n      }\n      post", "ci/trivy.sh'\n      }\n      post"),
+  "Jenkinsfile.stabilityAmd64 (stability on amd64)": without(/(gateStage\('Stability'\)\n\s*onAgent\(')arm64/, "$1amd64"),
+  "Jenkinsfile.trivyCached (Trivy without --fresh)": without("TRIVY_REPORT=reports/trivy-fresh.txt ci/trivy.sh --fresh'", "TRIVY_REPORT=reports/trivy-fresh.txt ci/trivy.sh'"),
+  "Jenkinsfile.soakStageTimeout (Soak shard 2/3 back on a stage options timeout)": without("        stage('Soak shard 2/3') {\n", "        stage('Soak shard 2/3') {\n          options { timeout(time: 60, unit: 'MINUTES') }\n"),
+  "Jenkinsfile.soakRaised (soak shard bound above 60 minutes)": without("queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60)", "queueBounded('free arm64 phone for Soak shard ' + index + '/3', 61)"),
+  "Jenkinsfile.trivyStageAgent (Trivy fresh DB on a stage agent with a stage timeout)": without(/( {6}steps \{\n {8}script \{\n {10}gateStage\('Trivy fresh DB'\))/, "      agent { label 'arm64 && docker && s3-browser' }\n      options { timeout(time: 20, unit: 'MINUTES') }\n$1"),
   "Jenkinsfile.noFlakySum (flaky counts never added up)": without("writeFile file: 'reports/flaky-count.txt'", "echo 'reports/flaky-count.txt'"),
 };
 
@@ -282,6 +296,10 @@ describe("the Jenkinsfile's nightly lane (repocheck)", () => {
     expect(f["Jenkinsfile.stabilityTwoRuns"]).toContain("three runs");
     expect(f["Jenkinsfile.stabilityNotClean"]).toContain("clean state");
     expect(f["Jenkinsfile.trivyCached"]).toContain("--fresh");
+    expect(f["Jenkinsfile.stabilityAmd64"]).toContain("Stability label is amd64");
+    expect(f["Jenkinsfile.soakStageTimeout"]).toContain("Soak shard 2 has a stage options timeout");
+    expect(f["Jenkinsfile.soakRaised"]).toContain("soak shard timeout is 61 minutes");
+    expect(f["Jenkinsfile.trivyStageAgent"]).toContain("Trivy fresh DB's bound counts the wait for an executor");
   });
 });
 
