@@ -138,6 +138,57 @@ def archiveReleaseCandidate() {
   }
 }
 
+// The minutes a stage may spend in the queue for an executor (and, for a shard, a phone whose per-node lock is free),
+// on top of its own bound. A declarative stage's `options { timeout }` also wraps its `agent` allocation, and a
+// timeout around `node` wraps the queue, so a busy agent burns the stage bound before the stage runs a step: the
+// nightly builds of 21 and 24 Nov 2026 were aborted when the Release dry-run stage's 20 minutes ran out waiting for an
+// executor on int21h-ws, the one amd64 agent, which board's CI fans out over and where a ralphd build holds an executor
+// while it waits for its lock; PR-45 #1 was aborted when an E2E shard's 20 minutes ran out waiting for hotel. So no
+// stage carries a stage `agent` or a stage `options { timeout }`: every stage takes its node through queueBounded.
+def queueWaitMinutes() {
+  return 60
+}
+
+// Runs body(bounded) under the queue allowance: body waits for its node (and lock) however it needs to, and once it
+// holds them it calls bounded { work }, which runs work under the stage's own bound of `minutes`; that bound starts
+// there, never in the queue. If the allowance runs out before bounded was called, the stage fails with an error that
+// names what it waited for, instead of being aborted as a timeout of a stage that never started. An abort once the
+// work has started, or a user abort, is rethrown unchanged. The caller names the stage for the gate first, so a stage
+// still in the queue is the one a failure names. The outer timeout is the allowance plus the bound, so work that
+// started within the allowance always has its full bound.
+def queueBounded(String what, int minutes, Closure body) {
+  long queued = System.currentTimeMillis()
+  Map state = [started: false]
+  Closure bounded = { Closure work ->
+    state.started = true
+    long waited = ((System.currentTimeMillis() - queued) / 1000L) as long
+    echo "On ${env.NODE_NAME} after ${waited} s in the queue; the ${minutes}-minute stage bound starts now"
+    timeout(time: minutes, unit: 'MINUTES') {
+      work()
+    }
+  }
+  try {
+    timeout(time: queueWaitMinutes() + minutes, unit: 'MINUTES') {
+      body(bounded)
+    }
+  } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+    if (!state.started && System.currentTimeMillis() - queued >= queueWaitMinutes() * 60000L) {
+      error "No ${what} within ${queueWaitMinutes() + minutes} minutes: the agents were busy and the stage never started"
+    }
+    throw e
+  }
+}
+
+// Runs body on a node of `label` under the stage bound of `minutes`, which starts once the executor is allocated
+// (it covers the checkout, which the body does itself); the queue wait is bounded by queueBounded's allowance.
+def onAgent(String label, int minutes, Closure body) {
+  queueBounded("executor on '${label}'", minutes) { bounded ->
+    node(label) {
+      bounded(body)
+    }
+  }
+}
+
 // One e2e shard of three, on an arm64 phone of its own. The phones are small (delta 2 executors / 7.5 GB,
 // hotel 8 GB, bravo 6 GB) and a shard wants ~3 GB for Playwright plus 1 GB for LocalStack, so the lock admits
 // one shard per agent at a time. Waiting for that lock on a node would hold an executor and serialise two
@@ -149,23 +200,28 @@ def e2eShard(int index) {
   gateStage('E2E')
   String exclude = ''
   boolean ran = false
-  for (int attempt = 0; attempt < 4 && !ran; attempt++) {
-    node("arm64 && docker && s3-browser${exclude}") {
-      lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
-        ran = true
-        env."E2E_NODE_${index}" = env.NODE_NAME
-        checkout scm
-        sh 'git clean -ffdxq'
-        try {
-          sh "CI=1 scripts/e2e-docker.sh --shard=${index}/3"
-        } finally {
-          // On every outcome: the pipeline's post { always } builds the reports from these.
-          stash name: "e2e-results-${index}", allowEmpty: true,
-                includes: 'junit/**, allure-results/**, playwright-report/**, test-results/results.json'
+  // 20 minutes per shard on its phone (the original e2e job's bound was 40); the queue and the refusals do not count.
+  queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20) { bounded ->
+    for (int attempt = 0; attempt < 4 && !ran; attempt++) {
+      node("arm64 && docker && s3-browser${exclude}") {
+        lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
+          ran = true
+          env."E2E_NODE_${index}" = env.NODE_NAME
+          bounded {
+            checkout scm
+            sh 'git clean -ffdxq'
+            try {
+              sh "CI=1 scripts/e2e-docker.sh --shard=${index}/3"
+            } finally {
+              // On every outcome: the pipeline's post { always } builds the reports from these.
+              stash name: "e2e-results-${index}", allowEmpty: true,
+                    includes: 'junit/**, allure-results/**, playwright-report/**, test-results/results.json'
+            }
+          }
         }
-      }
-      if (!ran) {
-        exclude += " && !${env.NODE_NAME}"
+        if (!ran) {
+          exclude += " && !${env.NODE_NAME}"
+        }
       }
     }
   }
@@ -184,22 +240,27 @@ def soakShard(int index) {
   gateStage('Soak')
   String exclude = ''
   boolean ran = false
-  for (int attempt = 0; attempt < 4 && !ran; attempt++) {
-    node("arm64 && docker && s3-browser${exclude}") {
-      lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
-        ran = true
-        env."E2E_NODE_${index}" = env.NODE_NAME
-        checkout scm
-        sh 'git clean -ffdxq'
-        try {
-          sh "CI=1 scripts/e2e-docker.sh --repeat-each=3 --shard=${index}/3"
-        } finally {
-          stash name: "soak-results-${index}", allowEmpty: true,
-                includes: 'junit/**, test-results/results.json'
+  // 60 minutes per shard on its phone; the queue and the refusals do not count.
+  queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60) { bounded ->
+    for (int attempt = 0; attempt < 4 && !ran; attempt++) {
+      node("arm64 && docker && s3-browser${exclude}") {
+        lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
+          ran = true
+          env."E2E_NODE_${index}" = env.NODE_NAME
+          bounded {
+            checkout scm
+            sh 'git clean -ffdxq'
+            try {
+              sh "CI=1 scripts/e2e-docker.sh --repeat-each=3 --shard=${index}/3"
+            } finally {
+              stash name: "soak-results-${index}", allowEmpty: true,
+                    includes: 'junit/**, test-results/results.json'
+            }
+          }
         }
-      }
-      if (!ran) {
-        exclude += " && !${env.NODE_NAME}"
+        if (!ran) {
+          exclude += " && !${env.NODE_NAME}"
+        }
       }
     }
   }
@@ -261,43 +322,44 @@ pipeline {
   }
 
   stages {
+    // Every stage takes its node through onAgent/queueBounded (no stage `agent`, no stage `options { timeout }`), so its
+    // bound starts on the node; with no stage agent there is no default checkout, so each body checks out itself.
     stage('Quality') {
-      agent { label 'arm64 && docker && s3-browser' }
-      // 20 minutes is the original quality job's bound; it is never raised (repocheckCiLane asserts it).
-      options { timeout(time: 20, unit: 'MINUTES'); skipDefaultCheckout(true) }
       steps {
         script {
           gateStage('Quality')
-          beginCheckout()
-          env.GATE_SHA = gateSha()
-        }
-        postGate('pending', 'Build running')
-        // The workspace persists between builds: start from the checkout alone.
-        sh 'git clean -ffdxq'
-        // ratchet:check compares against the merge base with origin/master, which a PR
-        // merge checkout may not carry as a ref.
-        sh 'git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master'
-        script { env.PACKAGING_CHANGED = packagingChanged() }
-        // ISO weekday of the build in UTC (1 = Monday): the Mutation stage's weekly guard reads it in `when`.
-        script { env.BUILD_DAY = sh(returnStdout: true, script: 'date -u +%u').trim() }
-        nodeSh('npm ci --no-audit --no-fund')
-        nodeSh('npm run typecheck')
-        // The ESLint JSON report is written first (a red lint still leaves it) and archived by post { always }.
-        nodeSh('npm run lint:report || true')
-        nodeSh('npm run lint')
-        nodeSh('npm run test:coverage')
-        nodeSh('npm run crap')
-        nodeSh('npm run ratchet:check')
-        nodeSh('npm run audit:prod')
-        sh 'ci/trivy.sh'
-        nodeSh('npm run build')
-        nodeSh('npm run sbom')
-      }
-      // Whatever the stage produced, red or green, goes to the reports in the pipeline's post { always }.
-      post {
-        always {
-          stash name: 'quality-results', allowEmpty: true,
-                includes: 'junit/**, coverage/**, allure-results-unit/**, reports/**, sbom/**'
+          // 20 minutes is the original quality job's bound; it is never raised (repocheckCiLane asserts it).
+          onAgent('arm64 && docker && s3-browser', 20) {
+            try {
+              beginCheckout()
+              env.GATE_SHA = gateSha()
+              postGate('pending', 'Build running')
+              // The workspace persists between builds: start from the checkout alone.
+              sh 'git clean -ffdxq'
+              // ratchet:check compares against the merge base with origin/master, which a PR
+              // merge checkout may not carry as a ref.
+              sh 'git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master'
+              env.PACKAGING_CHANGED = packagingChanged()
+              // ISO weekday of the build in UTC (1 = Monday): the Mutation stage's weekly guard reads it in `when`.
+              env.BUILD_DAY = sh(returnStdout: true, script: 'date -u +%u').trim()
+              nodeSh('npm ci --no-audit --no-fund')
+              nodeSh('npm run typecheck')
+              // The ESLint JSON report is written first (a red lint still leaves it) and archived by post { always }.
+              nodeSh('npm run lint:report || true')
+              nodeSh('npm run lint')
+              nodeSh('npm run test:coverage')
+              nodeSh('npm run crap')
+              nodeSh('npm run ratchet:check')
+              nodeSh('npm run audit:prod')
+              sh 'ci/trivy.sh'
+              nodeSh('npm run build')
+              nodeSh('npm run sbom')
+            } finally {
+              // Whatever the stage produced, red or green, goes to the reports in the pipeline's post { always }.
+              stash name: 'quality-results', allowEmpty: true,
+                    includes: 'junit/**, coverage/**, allure-results-unit/**, reports/**, sbom/**'
+            }
+          }
         }
       }
     }
@@ -306,7 +368,6 @@ pipeline {
     stage('E2E') {
       parallel {
         stage('E2E shard 1/3') {
-          options { timeout(time: 20, unit: 'MINUTES') }
           steps {
             script { e2eShard(1) }
           }
@@ -320,7 +381,6 @@ pipeline {
           }
         }
         stage('E2E shard 2/3') {
-          options { timeout(time: 20, unit: 'MINUTES') }
           steps {
             script { e2eShard(2) }
           }
@@ -334,7 +394,6 @@ pipeline {
           }
         }
         stage('E2E shard 3/3') {
-          options { timeout(time: 20, unit: 'MINUTES') }
           steps {
             script { e2eShard(3) }
           }
@@ -353,6 +412,8 @@ pipeline {
     // Builds the x64 AppImage and smoke-tests it headless, on the amd64 agent: the phones are arm64 and the smoke test
     // cannot run an x64 binary there. Runs on master always, elsewhere only when the change touches a packaging path
     // (PACKAGING_CHANGED, set in Quality); `beforeAgent` decides before an executor is taken. Never publishes.
+    // int21h-ws is shared with other jobs, so the stage takes it through onAgent: no stage `agent` and no stage
+    // `options { timeout }`, whose bound would include the wait for a free executor; the 20 minutes start on the node.
     stage('Release dry-run') {
       when {
         beforeAgent true
@@ -361,17 +422,20 @@ pipeline {
           expression { env.PACKAGING_CHANGED == 'true' }
         }
       }
-      agent { label 'amd64 && docker && s3-browser' }
-      options { timeout(time: 20, unit: 'MINUTES') }
       steps {
-        script { gateStage('Release dry-run') }
-        sh 'git clean -ffdxq'
-        nodeSh('npm ci --no-audit --no-fund')
-        nodeSh('npm run build')
-        // --x64 is explicit so the build does not depend on the agent's architecture. The Electron and
-        // electron-builder downloads go to the agent's npm cache directory instead of the throwaway container.
-        nodeSh('ELECTRON_CACHE=/npm-cache/electron ELECTRON_BUILDER_CACHE=/npm-cache/electron-builder npx electron-builder --linux AppImage --x64 -p never')
-        sh 'S3B_SMOKE_DOCKER_ARGS="--memory 3g" scripts/smoke-appimage.sh'
+        script {
+          gateStage('Release dry-run')
+          onAgent('amd64 && docker && s3-browser', 20) {
+            checkout scm
+            sh 'git clean -ffdxq'
+            nodeSh('npm ci --no-audit --no-fund')
+            nodeSh('npm run build')
+            // --x64 is explicit so the build does not depend on the agent's architecture. The Electron and
+            // electron-builder downloads go to the agent's npm cache directory instead of the throwaway container.
+            nodeSh('ELECTRON_CACHE=/npm-cache/electron ELECTRON_BUILDER_CACHE=/npm-cache/electron-builder npx electron-builder --linux AppImage --x64 -p never')
+            sh 'S3B_SMOKE_DOCKER_ARGS="--memory 3g" scripts/smoke-appimage.sh'
+          }
+        }
       }
     }
 
@@ -381,7 +445,6 @@ pipeline {
       when { expression { isNightly() } }
       parallel {
         stage('Soak shard 1/3') {
-          options { timeout(time: 60, unit: 'MINUTES') }
           steps {
             script { soakShard(1) }
           }
@@ -395,7 +458,6 @@ pipeline {
           }
         }
         stage('Soak shard 2/3') {
-          options { timeout(time: 60, unit: 'MINUTES') }
           steps {
             script { soakShard(2) }
           }
@@ -409,7 +471,6 @@ pipeline {
           }
         }
         stage('Soak shard 3/3') {
-          options { timeout(time: 60, unit: 'MINUTES') }
           steps {
             script { soakShard(3) }
           }
@@ -433,26 +494,26 @@ pipeline {
         beforeAgent true
         expression { isNightly() }
       }
-      agent { label 'arm64 && docker && s3-browser' }
-      options { timeout(time: 45, unit: 'MINUTES') }
       steps {
         script {
           gateStage('Stability')
-          sh 'git clean -ffdxq && mkdir stability-out'
-          for (int run = 1; run <= 3; run++) {
-            sh 'git clean -ffdxq -e stability-out'
-            nodeSh('npm ci --no-audit --no-fund')
-            nodeSh("npx vitest run || touch stability-out/failed; cp junit/vitest-results.json stability-out/run-${run}.json && cp junit/junit.xml stability-out/junit-${run}.xml")
+          onAgent('arm64 && docker && s3-browser', 45) {
+            try {
+              checkout scm
+              sh 'git clean -ffdxq && mkdir stability-out'
+              for (int run = 1; run <= 3; run++) {
+                sh 'git clean -ffdxq -e stability-out'
+                nodeSh('npm ci --no-audit --no-fund')
+                nodeSh("npx vitest run || touch stability-out/failed; cp junit/vitest-results.json stability-out/run-${run}.json && cp junit/junit.xml stability-out/junit-${run}.xml")
+              }
+              nodeSh('mkdir -p reports && cp stability-out/junit-3.xml reports/stability-junit.xml && node ci/mark-flaky.mjs --junit reports/stability-junit.xml --count-file reports/flaky-count-stability.txt stability-out/run-1.json stability-out/run-2.json stability-out/run-3.json')
+              if (fileExists('stability-out/failed')) {
+                error 'A stability run failed (retries are 0): see the marked JUnit and the flaky count'
+              }
+            } finally {
+              stash name: 'stability-results', allowEmpty: true, includes: 'reports/**, stability-out/**'
+            }
           }
-          nodeSh('mkdir -p reports && cp stability-out/junit-3.xml reports/stability-junit.xml && node ci/mark-flaky.mjs --junit reports/stability-junit.xml --count-file reports/flaky-count-stability.txt stability-out/run-1.json stability-out/run-2.json stability-out/run-3.json')
-          if (fileExists('stability-out/failed')) {
-            error 'A stability run failed (retries are 0): see the marked JUnit and the flaky count'
-          }
-        }
-      }
-      post {
-        always {
-          stash name: 'stability-results', allowEmpty: true, includes: 'reports/**, stability-out/**'
         }
       }
     }
@@ -464,16 +525,18 @@ pipeline {
         beforeAgent true
         expression { isNightly() }
       }
-      agent { label 'arm64 && docker && s3-browser' }
-      options { timeout(time: 20, unit: 'MINUTES') }
       steps {
-        script { gateStage('Trivy fresh DB') }
-        sh 'git clean -ffdxq'
-        sh 'TRIVY_REPORT=reports/trivy-fresh.txt ci/trivy.sh --fresh'
-      }
-      post {
-        always {
-          stash name: 'trivy-fresh-results', allowEmpty: true, includes: 'reports/trivy-fresh.txt'
+        script {
+          gateStage('Trivy fresh DB')
+          onAgent('arm64 && docker && s3-browser', 20) {
+            try {
+              checkout scm
+              sh 'git clean -ffdxq'
+              sh 'TRIVY_REPORT=reports/trivy-fresh.txt ci/trivy.sh --fresh'
+            } finally {
+              stash name: 'trivy-fresh-results', allowEmpty: true, includes: 'reports/trivy-fresh.txt'
+            }
+          }
         }
       }
     }
@@ -482,7 +545,7 @@ pipeline {
     // (isNightly()) and only when the build day is Monday (BUILD_DAY, set in Quality) or EXTENDED is ticked.
     // `beforeAgent` decides before an executor is taken. `npm run mutation` runs in the memory-capped node:22
     // container (nodeSh), fails the stage on a whole-run or per-module score under the break, and always leaves
-    // reports/mutation/; the stage's post publishes the HTML report and stashes the JSON for the `mutation` badge
+    // reports/mutation/; a finally on the node publishes the HTML report and stashes the JSON for the `mutation` badge
     // that the pipeline's post { always } sets from the score.
     stage('Mutation') {
       when {
@@ -495,19 +558,21 @@ pipeline {
           }
         }
       }
-      agent { label 'arm64 && docker && s3-browser' }
-      options { timeout(time: 90, unit: 'MINUTES') }
       steps {
-        script { gateStage('Mutation') }
-        sh 'git clean -ffdxq'
-        nodeSh('npm ci --no-audit --no-fund')
-        nodeSh('npm run mutation')
-      }
-      post {
-        always {
-          publishHTML([reportName: 'Mutation', reportDir: 'reports/mutation', reportFiles: 'mutation.html',
-                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
-          stash name: 'mutation-results', allowEmpty: true, includes: 'reports/mutation/**'
+        script {
+          gateStage('Mutation')
+          onAgent('arm64 && docker && s3-browser', 90) {
+            try {
+              checkout scm
+              sh 'git clean -ffdxq'
+              nodeSh('npm ci --no-audit --no-fund')
+              nodeSh('npm run mutation')
+            } finally {
+              publishHTML([reportName: 'Mutation', reportDir: 'reports/mutation', reportFiles: 'mutation.html',
+                           keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+              stash name: 'mutation-results', allowEmpty: true, includes: 'reports/mutation/**'
+            }
+          }
         }
       }
     }
