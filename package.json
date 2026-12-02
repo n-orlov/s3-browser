@@ -155,6 +155,7 @@
     "yaml": "^2.9.1"
   },
   "overrides": {
-    "dompurify": "^3.4.17"
+    "dompurify": "^3.4.17",
+    "tar": "^8.0.0"
   }
 }
