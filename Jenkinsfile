@@ -2,11 +2,20 @@
 //
 // Quality runs on an arm64 phone agent. The phones are musl hosts, so every Node
 // command runs in a glibc node:22 container with a memory cap; only Trivy (it drives
-// the docker daemon itself) runs on the agent. The workspace persists between builds,
-// so each stage starts from `git clean -ffdxq`.
+// the docker daemon itself) runs on the agent. Agents are ephemeral: every node block deletes its
+// own workspace and its @tmp sibling when it ends (wipeWorkspace), so each stage starts from a fresh
+// checkout (the `git clean -ffdxq` stays as a guard). The npm cache lives outside the workspace.
 //
 // Shared library: github.com/n-orlov/jenkins-library (notifyTelegram and friends).
 @Library('homelab') _
+
+// Deletes the workspace this node block was given, and its @tmp sibling, on every outcome (called from a finally at the
+// end of each node block). $WORKSPACE is exactly the allocation Jenkins leased to this block (the base name, or @2/@3 when a
+// concurrent block on the same agent holds the base), so a sibling's live workspace is never touched. Never fails the build.
+def wipeWorkspace() {
+  cleanWs(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true)
+  dir("${env.WORKSPACE}@tmp") { deleteDir() }
+}
 
 // One Node command in a throwaway node:22 container with the workspace mounted. Memory is
 // capped (the phones are 6-8 GB and run other work); the npm cache lives on the agent so a
@@ -26,6 +35,7 @@ def nodeSh(String cmd) {
         sh ci/capture.sh "$S3B_CMD" docker run --rm --name "$name" --memory 3g --memory-swap 3g \
           --user "$(id -u):$(id -g)" -v "$PWD:/app" -v "$cache:/npm-cache" -w /app \
           -e HOME=/tmp/home -e npm_config_cache=/npm-cache -e CI=1 -e S3B_CMD \
+          -e npm_config_registry -e npm_config_fetch_timeout -e npm_config_fetch_retries \
           node:22 sh -c 'mkdir -p "$HOME" && git config --global --add safe.directory /app && eval "$S3B_CMD"'
       '''
     } catch (err) {
@@ -126,11 +136,15 @@ def postGate(String state, String desc) {
 // reached a checkout takes one here).
 def finishGate(String state, String desc) {
   node('arm64 && docker && s3-browser') {
-    if (!env.GATE_SHA) {
-      beginCheckout()
-      env.GATE_SHA = gateSha()
+    try {
+      if (!env.GATE_SHA) {
+        beginCheckout()
+        env.GATE_SHA = gateSha()
+      }
+      postGate(state, desc)
+    } finally {
+      wipeWorkspace()
     }
-    postGate(state, desc)
   }
 }
 
@@ -139,13 +153,17 @@ def finishGate(String state, String desc) {
 // master build calls it. The pipeline agent is none, so it takes a node; the sha is the one the gate status names.
 def archiveReleaseCandidate() {
   node('arm64 && docker && s3-browser') {
-    if (!env.GATE_SHA) {
-      beginCheckout()
-      env.GATE_SHA = gateSha()
+    try {
+      if (!env.GATE_SHA) {
+        beginCheckout()
+        env.GATE_SHA = gateSha()
+      }
+      writeFile file: 'release-candidate.json',
+                text: "{\"job\": \"${env.JOB_NAME}\", \"build\": ${env.BUILD_NUMBER}, \"sha\": \"${env.GATE_SHA}\"}\n"
+      archiveArtifacts artifacts: 'release-candidate.json', fingerprint: true
+    } finally {
+      wipeWorkspace()
     }
-    writeFile file: 'release-candidate.json',
-              text: "{\"job\": \"${env.JOB_NAME}\", \"build\": ${env.BUILD_NUMBER}, \"sha\": \"${env.GATE_SHA}\"}\n"
-    archiveArtifacts artifacts: 'release-candidate.json', fingerprint: true
   }
 }
 
@@ -195,7 +213,11 @@ def queueBounded(String what, int minutes, Closure body) {
 def onAgent(String label, int minutes, Closure body) {
   queueBounded("executor on '${label}'", minutes) { bounded ->
     node(label) {
-      bounded(body)
+      try {
+        bounded(body)
+      } finally {
+        wipeWorkspace()
+      }
     }
   }
 }
@@ -243,23 +265,27 @@ def e2eShard(int index) {
   queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20) { bounded ->
     while (!ran) {
       node("arm64 && docker && s3-browser${exclude}") {
-        lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
-          ran = true
-          env."E2E_NODE_${index}" = env.NODE_NAME
-          bounded {
-            checkout scm
-            sh 'git clean -ffdxq'
-            try {
-              sh "CI=1 scripts/e2e-docker.sh --shard=${index}/3"
-            } finally {
-              // On every outcome: the pipeline's post { always } builds the reports from these.
-              stash name: "e2e-results-${index}", allowEmpty: true,
-                    includes: 'junit/**, allure-results/**, playwright-report/**, test-results/results.json'
+        try {
+          lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
+            ran = true
+            env."E2E_NODE_${index}" = env.NODE_NAME
+            bounded {
+              checkout scm
+              sh 'git clean -ffdxq'
+              try {
+                sh "CI=1 scripts/e2e-docker.sh --shard=${index}/3"
+              } finally {
+                // On every outcome: the pipeline's post { always } builds the reports from these.
+                stash name: "e2e-results-${index}", allowEmpty: true,
+                      includes: 'junit/**, allure-results/**, playwright-report/**, test-results/results.json'
+              }
             }
           }
-        }
-        if (!ran) {
-          phones.refused << env.NODE_NAME
+          if (!ran) {
+            phones.refused << env.NODE_NAME
+          }
+        } finally {
+          wipeWorkspace()
         }
       }
       if (!ran) {
@@ -287,22 +313,26 @@ def soakShard(int index) {
   queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60) { bounded ->
     while (!ran) {
       node("arm64 && docker && s3-browser${exclude}") {
-        lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
-          ran = true
-          env."E2E_NODE_${index}" = env.NODE_NAME
-          bounded {
-            checkout scm
-            sh 'git clean -ffdxq'
-            try {
-              sh "CI=1 scripts/e2e-docker.sh --repeat-each=3 --shard=${index}/3"
-            } finally {
-              stash name: "soak-results-${index}", allowEmpty: true,
-                    includes: 'junit/**, test-results/results.json'
+        try {
+          lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
+            ran = true
+            env."E2E_NODE_${index}" = env.NODE_NAME
+            bounded {
+              checkout scm
+              sh 'git clean -ffdxq'
+              try {
+                sh "CI=1 scripts/e2e-docker.sh --repeat-each=3 --shard=${index}/3"
+              } finally {
+                stash name: "soak-results-${index}", allowEmpty: true,
+                      includes: 'junit/**, test-results/results.json'
+              }
             }
           }
-        }
-        if (!ran) {
-          phones.refused << env.NODE_NAME
+          if (!ran) {
+            phones.refused << env.NODE_NAME
+          }
+        } finally {
+          wipeWorkspace()
         }
       }
       if (!ran) {
@@ -324,19 +354,23 @@ def e2eShardCleanup(int index) {
     return
   }
   node(nodeName) {
-    withEnv(["S3B_SHARD=${index}"]) {
-      sh '''
-        tag="$(printf %s "$BUILD_TAG" | tr -c 'A-Za-z0-9_.-' '-')-shard${S3B_SHARD}-"
-        ids="$(docker ps -aq --filter "name=s3b-.*-${tag}" || true)"
-        vols=""
-        for id in $ids; do
-          vols="$vols $(docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' "$id" 2>/dev/null || true)"
-        done
-        if [ -n "$ids" ]; then docker rm -fv $ids >/dev/null 2>&1 || true; fi
-        if [ -n "$(echo $vols)" ]; then docker volume rm $vols >/dev/null 2>&1 || true; fi
-        nets="$(docker network ls -q --filter "name=s3b-e2e-${tag}" || true)"
-        if [ -n "$nets" ]; then docker network rm $nets >/dev/null 2>&1 || true; fi
-      '''
+    try {
+      withEnv(["S3B_SHARD=${index}"]) {
+        sh '''
+          tag="$(printf %s "$BUILD_TAG" | tr -c 'A-Za-z0-9_.-' '-')-shard${S3B_SHARD}-"
+          ids="$(docker ps -aq --filter "name=s3b-.*-${tag}" || true)"
+          vols=""
+          for id in $ids; do
+            vols="$vols $(docker inspect -f '{{range .Mounts}}{{.Name}} {{end}}' "$id" 2>/dev/null || true)"
+          done
+          if [ -n "$ids" ]; then docker rm -fv $ids >/dev/null 2>&1 || true; fi
+          if [ -n "$(echo $vols)" ]; then docker volume rm $vols >/dev/null 2>&1 || true; fi
+          nets="$(docker network ls -q --filter "name=s3b-e2e-${tag}" || true)"
+          if [ -n "$nets" ]; then docker network rm $nets >/dev/null 2>&1 || true; fi
+        '''
+      }
+    } finally {
+      wipeWorkspace()
     }
   }
 }
@@ -637,105 +671,109 @@ pipeline {
     always {
       script {
         node('arm64 && docker && s3-browser') {
-          checkout scm
-          sh 'git clean -ffdxq'
-          Map stashes = ['quality-results': '.', 'e2e-results-1': 'e2e-1', 'e2e-results-2': 'e2e-2', 'e2e-results-3': 'e2e-3',
-                              'mutation-results': '.',
-                              'stability-results': '.', 'trivy-fresh-results': '.',
-                              'soak-results-1': 'soak-1', 'soak-results-2': 'soak-2', 'soak-results-3': 'soak-3']
-          for (def entry : stashes.entrySet()) {
-            try {
-              dir(entry.value) {
-                unstash entry.key
+          try {
+            checkout scm
+            sh 'git clean -ffdxq'
+            Map stashes = ['quality-results': '.', 'e2e-results-1': 'e2e-1', 'e2e-results-2': 'e2e-2', 'e2e-results-3': 'e2e-3',
+                                'mutation-results': '.',
+                                'stability-results': '.', 'trivy-fresh-results': '.',
+                                'soak-results-1': 'soak-1', 'soak-results-2': 'soak-2', 'soak-results-3': 'soak-3']
+            for (def entry : stashes.entrySet()) {
+              try {
+                dir(entry.value) {
+                  unstash entry.key
+                }
+              } catch (err) {
+                echo "No stash ${entry.key} (its stage did not reach the end): ${err.message}"
               }
-            } catch (err) {
-              echo "No stash ${entry.key} (its stage did not reach the end): ${err.message}"
             }
-          }
-          // The soak's flaky marking: one run of ci/mark-flaky.mjs over the JSON reports of all three shards (their JUnit
-          // files are rewritten in place), since --shard spreads a test's repeats over the shards. Skipped when the
-          // soak did not run or a shard left no report.
-          String soakJunit = ''
-          String soakReports = ''
-          for (int shard = 1; shard <= 3; shard++) {
-            if (fileExists("soak-${shard}/test-results/results.json") && fileExists("soak-${shard}/junit/e2e-junit.xml")) {
-              soakJunit += " --junit soak-${shard}/junit/e2e-junit.xml"
-              soakReports += " soak-${shard}/test-results/results.json"
+            // The soak's flaky marking: one run of ci/mark-flaky.mjs over the JSON reports of all three shards (their JUnit
+            // files are rewritten in place), since --shard spreads a test's repeats over the shards. Skipped when the
+            // soak did not run or a shard left no report.
+            String soakJunit = ''
+            String soakReports = ''
+            for (int shard = 1; shard <= 3; shard++) {
+              if (fileExists("soak-${shard}/test-results/results.json") && fileExists("soak-${shard}/junit/e2e-junit.xml")) {
+                soakJunit += " --junit soak-${shard}/junit/e2e-junit.xml"
+                soakReports += " soak-${shard}/test-results/results.json"
+              }
             }
-          }
-          if (soakReports) {
+            if (soakReports) {
+              catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                nodeSh("mkdir -p reports && node ci/mark-flaky.mjs${soakJunit} --count-file reports/flaky-count-soak.txt${soakReports}")
+              }
+            }
+            // The nightly lane's flaky count: the sum of what ci/mark-flaky.mjs wrote for Stability and for the soak.
+            // Absent when none of them ran, which the summary and the Telegram message read as "not measured".
+            int flakyTotal = 0
+            boolean flakyMeasured = false
+            for (String counted : ['reports/flaky-count-stability.txt', 'reports/flaky-count-soak.txt']) {
+              if (fileExists(counted)) {
+                flakyMeasured = true
+                flakyTotal += readFile(counted).trim().toInteger()
+              }
+            }
+            if (flakyMeasured) {
+              writeFile file: 'reports/flaky-count.txt', text: "${flakyTotal}\n"
+            }
+            // Unit JUnit from Quality, e2e JUnit from each shard. skipMarkingBuildUnstable: a failing test already fails its stage.
+            junit testResults: 'junit/junit.xml, e2e-*/junit/e2e-junit.xml', allowEmptyResults: true,
+                  skipMarkingBuildUnstable: true, skipPublishingChecks: true
+            // One Allure report from the unit and every shard's e2e results, with the trend history of the previous
+            // build (history.jsonl inside the archived allure-history/) copied in before it is generated. The same copy
+            // brings the previous build's mutation-badge/score.txt, which the mutation badge shows when Stryker did not run.
+            copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**, mutation-badge/**',
+                          target: 'previous', optional: true, fingerprintArtifacts: false
             catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-              nodeSh("mkdir -p reports && node ci/mark-flaky.mjs${soakJunit} --count-file reports/flaky-count-soak.txt${soakReports}")
+              sh '''
+                mkdir -p allure-report allure-history
+                if [ -f previous/allure-history/history.jsonl ]; then cp previous/allure-history/history.jsonl allure-report/history.jsonl; fi
+                inputs=""
+                for d in allure-results-unit e2e-1/allure-results e2e-2/allure-results e2e-3/allure-results; do
+                  if [ -d "$d" ]; then inputs="$inputs $d"; fi
+                done
+                echo "$inputs" > allure-inputs.txt
+              '''
+              nodeSh('npx --yes allure@3.20.1 generate $(cat allure-inputs.txt) --config scripts/allurerc.mjs --output allure-report')
+              sh 'if [ -f allure-report/history.jsonl ]; then cp allure-report/history.jsonl allure-history/history.jsonl; fi'
             }
-          }
-          // The nightly lane's flaky count: the sum of what ci/mark-flaky.mjs wrote for Stability and for the soak.
-          // Absent when none of them ran, which the summary and the Telegram message read as "not measured".
-          int flakyTotal = 0
-          boolean flakyMeasured = false
-          for (String counted : ['reports/flaky-count-stability.txt', 'reports/flaky-count-soak.txt']) {
-            if (fileExists(counted)) {
-              flakyMeasured = true
-              flakyTotal += readFile(counted).trim().toInteger()
+            publishHTML([reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',
+                         keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+            // The CI summary page: unit and e2e counts, coverage against the thresholds, CRAP and the flaky count,
+            // rendered by scripts/summary from the reports above (a missing report reads as "no data").
+            catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+              nodeSh('node scripts/summary/summary.ts html ci-summary')
             }
-          }
-          if (flakyMeasured) {
-            writeFile file: 'reports/flaky-count.txt', text: "${flakyTotal}\n"
-          }
-          // Unit JUnit from Quality, e2e JUnit from each shard. skipMarkingBuildUnstable: a failing test already fails its stage.
-          junit testResults: 'junit/junit.xml, e2e-*/junit/e2e-junit.xml', allowEmptyResults: true,
-                skipMarkingBuildUnstable: true, skipPublishingChecks: true
-          // One Allure report from the unit and every shard's e2e results, with the trend history of the previous
-          // build (history.jsonl inside the archived allure-history/) copied in before it is generated. The same copy
-          // brings the previous build's mutation-badge/score.txt, which the mutation badge shows when Stryker did not run.
-          copyArtifacts projectName: env.JOB_NAME, selector: lastCompleted(), filter: 'allure-history/**, mutation-badge/**',
-                        target: 'previous', optional: true, fingerprintArtifacts: false
-          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-            sh '''
-              mkdir -p allure-report allure-history
-              if [ -f previous/allure-history/history.jsonl ]; then cp previous/allure-history/history.jsonl allure-report/history.jsonl; fi
-              inputs=""
-              for d in allure-results-unit e2e-1/allure-results e2e-2/allure-results e2e-3/allure-results; do
-                if [ -d "$d" ]; then inputs="$inputs $d"; fi
-              done
-              echo "$inputs" > allure-inputs.txt
-            '''
-            nodeSh('npx --yes allure@3.20.1 generate $(cat allure-inputs.txt) --config scripts/allurerc.mjs --output allure-report')
-            sh 'if [ -f allure-report/history.jsonl ]; then cp allure-report/history.jsonl allure-history/history.jsonl; fi'
-          }
-          publishHTML([reportName: 'Allure', reportDir: 'allure-report', reportFiles: 'index.html',
-                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
-          // The CI summary page: unit and e2e counts, coverage against the thresholds, CRAP and the flaky count,
-          // rendered by scripts/summary from the reports above (a missing report reads as "no data").
-          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-            nodeSh('node scripts/summary/summary.ts html ci-summary')
-          }
-          publishHTML([reportName: 'CI summary', reportDir: 'ci-summary', reportFiles: 'index.html',
-                       keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
-          // The flaky count for the Telegram message in post { cleanup } (ci/mark-flaky.mjs writes it in the nightly lane).
-          env.FLAKY_COUNT = fileExists('reports/flaky-count.txt') ? readFile('reports/flaky-count.txt').trim() : 'not measured'
-          // README badges, served publicly at https://int21h.mooo.com/jenkins-static/s3-browser/ci/<branch>/<id>.svg
-          // (`build` is the plugin's own). Declared on every build, so a build without a report shows "not run" and
-          // never the previous build's numbers, except `mutation`, which carries the last measured score forward
-          // (mutation-badge/score.txt); scripts/badges/jenkins.ts computes status and colour from the reports.
-          def badges = [
-            tests: addEmbeddableBadgeConfiguration(id: 'tests', subject: 'tests', status: 'not run', color: 'lightgrey'),
-            coverage: addEmbeddableBadgeConfiguration(id: 'coverage', subject: 'coverage', status: 'not run', color: 'lightgrey'),
-            quality: addEmbeddableBadgeConfiguration(id: 'quality', subject: 'quality', status: 'not run', color: 'lightgrey'),
-            mutation: addEmbeddableBadgeConfiguration(id: 'mutation', subject: 'mutation', status: 'not run', color: 'lightgrey'),
-          ]
-          catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
-            nodeSh('npm run --silent badges:ci -- ci-summary/badges.txt')
-            for (String line : readFile('ci-summary/badges.txt').split('\n')) {
-              int eq = line.indexOf('=')
-              int bar = line.lastIndexOf('|')
-              if (eq > 0 && bar > eq && badges.containsKey(line.substring(0, eq))) {
-                badges[line.substring(0, eq)].setStatus(line.substring(eq + 1, bar))
-                badges[line.substring(0, eq)].setColor(line.substring(bar + 1))
+            publishHTML([reportName: 'CI summary', reportDir: 'ci-summary', reportFiles: 'index.html',
+                         keepAll: true, alwaysLinkToLastBuild: true, allowMissing: true])
+            // The flaky count for the Telegram message in post { cleanup } (ci/mark-flaky.mjs writes it in the nightly lane).
+            env.FLAKY_COUNT = fileExists('reports/flaky-count.txt') ? readFile('reports/flaky-count.txt').trim() : 'not measured'
+            // README badges, served publicly at https://int21h.mooo.com/jenkins-static/s3-browser/ci/<branch>/<id>.svg
+            // (`build` is the plugin's own). Declared on every build, so a build without a report shows "not run" and
+            // never the previous build's numbers, except `mutation`, which carries the last measured score forward
+            // (mutation-badge/score.txt); scripts/badges/jenkins.ts computes status and colour from the reports.
+            def badges = [
+              tests: addEmbeddableBadgeConfiguration(id: 'tests', subject: 'tests', status: 'not run', color: 'lightgrey'),
+              coverage: addEmbeddableBadgeConfiguration(id: 'coverage', subject: 'coverage', status: 'not run', color: 'lightgrey'),
+              quality: addEmbeddableBadgeConfiguration(id: 'quality', subject: 'quality', status: 'not run', color: 'lightgrey'),
+              mutation: addEmbeddableBadgeConfiguration(id: 'mutation', subject: 'mutation', status: 'not run', color: 'lightgrey'),
+            ]
+            catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+              nodeSh('npm run --silent badges:ci -- ci-summary/badges.txt')
+              for (String line : readFile('ci-summary/badges.txt').split('\n')) {
+                int eq = line.indexOf('=')
+                int bar = line.lastIndexOf('|')
+                if (eq > 0 && bar > eq && badges.containsKey(line.substring(0, eq))) {
+                  badges[line.substring(0, eq)].setStatus(line.substring(eq + 1, bar))
+                  badges[line.substring(0, eq)].setColor(line.substring(bar + 1))
+                }
               }
             }
+            archiveArtifacts artifacts: 'coverage/**, reports/eslint.json, sbom/**, reports/trivy.txt, e2e-*/playwright-report/**, allure-history/**, mutation-badge/**, reports/trivy-fresh.txt, reports/flaky-count.txt, reports/stability-junit.xml, stability-out/**, soak-*/junit/**, reports/flaky-count-soak.txt',
+                             allowEmptyArchive: true
+          } finally {
+            wipeWorkspace()
           }
-          archiveArtifacts artifacts: 'coverage/**, reports/eslint.json, sbom/**, reports/trivy.txt, e2e-*/playwright-report/**, allure-history/**, mutation-badge/**, reports/trivy-fresh.txt, reports/flaky-count.txt, reports/stability-junit.xml, stability-out/**, soak-*/junit/**, reports/flaky-count-soak.txt',
-                           allowEmptyArchive: true
         }
       }
     }
@@ -766,8 +804,12 @@ pipeline {
         boolean sound = (env.BRANCH_NAME == 'master' || isNightly()) && (result == 'FAILURE' || result == 'ABORTED')
         try {
           node('arm64 && docker && s3-browser') {
-            notifyTelegram(notifyOn: 'ALL', silent: !sound,
-                           extra: "Result: ${result} · flaky tests: ${env.FLAKY_COUNT ?: 'not measured'}" + (result != 'SUCCESS' && env.GATE_STEP ? " · failed step: ${env.GATE_STEP}" : '') + (isNightly() ? ' · nightly (extended lane)' : ''))
+            try {
+              notifyTelegram(notifyOn: 'ALL', silent: !sound,
+                             extra: "Result: ${result} · flaky tests: ${env.FLAKY_COUNT ?: 'not measured'}" + (result != 'SUCCESS' && env.GATE_STEP ? " · failed step: ${env.GATE_STEP}" : '') + (isNightly() ? ' · nightly (extended lane)' : ''))
+            } finally {
+              wipeWorkspace()
+            }
           }
         } catch (err) {
           echo "Telegram notification failed (the build result is unchanged): ${err.message}"

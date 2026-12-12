@@ -430,11 +430,12 @@ function notifyProblems(jenkinsfile: string): string[] {
     else if (cleanup[end] === ")" && --depth === 0) break;
   }
   const after = cleanup.slice(end + 1);
-  if (!/^[\s}]*catch \(\w+\) \{\s*echo [^\n]*\s*\}[\s}]*$/.test(after)) {
+  if (!/^[\s}]*(?:finally \{\s*wipeWorkspace\(\)\s*[\s}]*)?catch \(\w+\) \{\s*echo [^\n]*\s*\}[\s}]*$/.test(after)) {
     problems.push("notifyTelegram is not the last step of post { cleanup }");
   }
   // Best-effort: the call is inside a try whose catch only logs.
-  const before = cleanup.slice(0, call.index);
+  // The try that precedes the call directly is the node block's own (its finally is wipeWorkspace), not the one that swallows the error.
+  const before = cleanup.slice(0, call.index).replace(/\btry \{\s*$/, "");
   if (!/\btry \{[^]*$/.test(before) || /\}\s*catch \(\w+\) \{[^]*$/.test(before)) {
     problems.push("notifyTelegram is not wrapped in try/catch, so its error could change the build result");
   }
@@ -492,7 +493,7 @@ GATE_FIXTURES["Jenkinsfile.defaultCheckout (Quality takes the default checkout)"
 GATE_FIXTURES["Jenkinsfile.noBegin (Quality skips beginCheckout)"] = without("              beginCheckout()\n              env.GATE_SHA = gateSha()", "              env.GATE_SHA = gateSha()");
 GATE_FIXTURES["Jenkinsfile.noReset (beginCheckout keeps earlier builds' reflog)"] = without(/ {4}rm -f "\$\(git rev-parse --git-path logs\/HEAD\)"\n/, "");
 GATE_FIXTURES["Jenkinsfile.noBoundary (beginCheckout records no boundary)"] = without(/ {4}echo "\$boundary" > "\$\(git rev-parse --git-path gate-sha-boundary\)"\n/, "");
-GATE_FIXTURES["Jenkinsfile.bareCheckout (finishGate checks out without beginCheckout)"] = without("      beginCheckout()\n      env.GATE_SHA = gateSha()\n    }\n    postGate", "      checkout scm\n      env.GATE_SHA = gateSha()\n    }\n    postGate");
+GATE_FIXTURES["Jenkinsfile.bareCheckout (finishGate checks out without beginCheckout)"] = without("        beginCheckout()\n        env.GATE_SHA = gateSha()\n      }\n      postGate", "        checkout scm\n        env.GATE_SHA = gateSha()\n      }\n      postGate");
 
 const E2E_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noLock (shard body without lock)": without(/lock\(resource: "s3b-e2e-\$\{env\.NODE_NAME\}", skipIfLocked: true\) \{/, "if (true) {"),
@@ -511,18 +512,18 @@ const RELEASE_FIXTURES: Record<string, string> = {
 };
 
 const REPORT_FIXTURES: Record<string, string> = {
-  "Jenkinsfile.junitOnSuccess (junit moved to post { success })": without(/ {10}junit testResults:[^\n]*\n[^\n]*\n(?= {10}\/\/ One Allure)/, "").replace(
+  "Jenkinsfile.junitOnSuccess (junit moved to post { success })": without(/ {12}junit testResults:[^\n]*\n[^\n]*\n(?= {12}\/\/ One Allure)/, "").replace(
     "    success {\n",
     "    success {\n      junit testResults: 'junit/junit.xml, e2e-*/junit/e2e-junit.xml', allowEmptyResults: true\n",
   ),
-  "Jenkinsfile.noHistory (without the copyArtifacts history step)": without(/ {10}copyArtifacts projectName:[^\n]*\n[^\n]*\n/, ""),
-  "Jenkinsfile.noPublish (without publishHTML)": without(/ {10}publishHTML\(\[reportName: 'Allure'[^\n]*\n[^\n]*\n/, ""),
-  "Jenkinsfile.noSummaryPublish (without publishing the CI summary page)": without(/ {10}publishHTML\(\[reportName: 'CI summary'[^\n]*\n[^\n]*\n/, ""),
-  "Jenkinsfile.noSummaryRender (without rendering the CI summary page)": without(/ {12}nodeSh\('node scripts\/summary\/summary\.ts html ci-summary'\)\n/, ""),
+  "Jenkinsfile.noHistory (without the copyArtifacts history step)": without(/ {12}copyArtifacts projectName:[^\n]*\n[^\n]*\n/, ""),
+  "Jenkinsfile.noPublish (without publishHTML)": without(/ {12}publishHTML\(\[reportName: 'Allure'[^\n]*\n[^\n]*\n/, ""),
+  "Jenkinsfile.noSummaryPublish (without publishing the CI summary page)": without(/ {12}publishHTML\(\[reportName: 'CI summary'[^\n]*\n[^\n]*\n/, ""),
+  "Jenkinsfile.noSummaryRender (without rendering the CI summary page)": without(/ {14}nodeSh\('node scripts\/summary\/summary\.ts html ci-summary'\)\n/, ""),
   "Jenkinsfile.noPlaywrightArchive (archive without the Playwright report)": without(", e2e-*/playwright-report/**", ""),
   "Jenkinsfile.noEslintArchive (archive without the ESLint JSON)": without(", reports/eslint.json", ""),
-  "Jenkinsfile.noMutationBadge (without the mutation badge)": without(/ {12}mutation: addEmbeddableBadgeConfiguration[^\n]*\n/, ""),
-  "Jenkinsfile.badgesNeverSet (badges declared but status and color never set)": without(/ {16}badges\[line\.substring\(0, eq\)\]\.setStatus[^\n]*\n {16}badges\[line\.substring\(0, eq\)\]\.setColor[^\n]*\n/, ""),
+  "Jenkinsfile.noMutationBadge (without the mutation badge)": without(/ {14}mutation: addEmbeddableBadgeConfiguration[^\n]*\n/, ""),
+  "Jenkinsfile.badgesNeverSet (badges declared but status and color never set)": without(/ {18}badges\[line\.substring\(0, eq\)\]\.setStatus[^\n]*\n {18}badges\[line\.substring\(0, eq\)\]\.setColor[^\n]*\n/, ""),
   "Jenkinsfile.noMutationCarryCopy (the previous build's mutation score not copied in)": without("filter: 'allure-history/**, mutation-badge/**'", "filter: 'allure-history/**'"),
   "Jenkinsfile.noMutationCarryArchive (the mutation score not archived for the next build)": without("allure-history/**, mutation-badge/**, reports/trivy-fresh.txt", "allure-history/**, reports/trivy-fresh.txt"),
 };
@@ -785,7 +786,7 @@ const ON_AGENT_FIXTURES: Record<string, string> = {
     "        stage('E2E shard 1/3') {\n          options { timeout(time: 20, unit: 'MINUTES') }\n",
   ),
   "Jenkinsfile.shardBoundOutsideLock (e2eShard runs its script outside bounded)": without(
-    /( {10}env\."E2E_NODE_\$\{index\}" = env\.NODE_NAME\n {10})bounded \{(\n {12}checkout scm\n {12}sh 'git clean -ffdxq'\n {12}try \{\n {14}sh "CI=1 scripts\/e2e-docker\.sh --shard)/,
+    /( {12}env\."E2E_NODE_\$\{index\}" = env\.NODE_NAME\n {12})bounded \{(\n {14}checkout scm\n {14}sh 'git clean -ffdxq'\n {14}try \{\n {16}sh "CI=1 scripts\/e2e-docker\.sh --shard)/,
     "$1if (true) {$2",
   ),
   "Jenkinsfile.mutationStageAgent (Mutation back on a stage agent with a stage timeout)": without(
@@ -888,8 +889,8 @@ const REFUSAL_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noReset (exclusions never reset)": without(/ {4}phones\.refused = \[\]\n/, ""),
   "Jenkinsfile.noSleep (asks again at once after a full round of refusals)": without(/ {4}sleep\(time: 30, unit: 'SECONDS'\)\n/, ""),
   "Jenkinsfile.excludeOnNode (soak exclusions built on the node)": without(
-    /(def soakShard[\s\S]*?)phones\.refused << env\.NODE_NAME\n( {8}\}\n {6}\}\n)( {6})if \(!ran\) \{\n {8}exclude = nextPhoneExclusion\(phones\)\n {6}\}\n/,
-    "$1phones.refused << env.NODE_NAME\n          exclude = nextPhoneExclusion(phones)\n$2",
+    /(def soakShard[\s\S]*?)phones\.refused << env\.NODE_NAME\n( {10}\}\n {8}\} finally \{\n {10}wipeWorkspace\(\)\n {8}\}\n {6}\}\n)( {6})if \(!ran\) \{\n {8}exclude = nextPhoneExclusion\(phones\)\n {6}\}\n/,
+    "$1phones.refused << env.NODE_NAME\n            exclude = nextPhoneExclusion(phones)\n$2",
   ),
 };
 
@@ -986,5 +987,18 @@ describe("the Jenkinsfile posts the Telegram message last, in post { cleanup } (
     expect(soundOnUnstable).toContain("sound condition");
     expect(noTry).toContain("try/catch");
     expect(noFlaky).toContain("flaky count");
+  });
+});
+
+describe("every node block of the Jenkinsfile deletes its workspace (repocheck)", () => {
+  it("ends each node(...) block with wipeWorkspace() in a finally", () => {
+    const nodes = real.match(/^\s*node\([^\n]*\) \{$/gm) ?? [];
+    expect(nodes.length).toBeGreaterThanOrEqual(8);
+    expect((real.match(/^\s*wipeWorkspace\(\)$/gm) ?? []).length).toBe(nodes.length);
+    expect(real).toMatch(/def wipeWorkspace\(\) \{\n  cleanWs\(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true\)\n  dir\("\$\{env\.WORKSPACE\}@tmp"\) \{ deleteDir\(\) \}/);
+  });
+  it("deletes the release job's workspace in post { cleanup }", () => {
+    const release = readFileSync(path.join(__dirname, "..", "..", "Jenkinsfile.release"), "utf8");
+    expect(release).toMatch(/cleanup \{[\s\S]*cleanWs\(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true\)/);
   });
 });

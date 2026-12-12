@@ -15,6 +15,7 @@
 //
 // The GitHub steps are phases of ci/release-stage.sh; the build is ci/release-build.sh. The agent is
 // the amd64 host (the x64 AppImage, its smoke run and the wine-built Windows exes need it).
+// The agent is ephemeral: post { cleanup } deletes the workspace and its @tmp after the Telegram message.
 @Library('homelab') _
 
 pipeline {
@@ -51,7 +52,7 @@ pipeline {
     // archives release-candidate.json, so a build that was not green has none and the copy fails.
     stage('Candidate') {
       steps {
-        // The workspace persists between builds: a stale draft id or candidate must not leak into this one.
+        // A stale draft id or candidate must not leak into this build (the workspace is deleted at the end, but not on an agent crash).
         sh 'rm -rf candidate dist "$STATE_DIR"'
         script {
           if (!(params.VERSION ==~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/)) {
@@ -200,6 +201,9 @@ pipeline {
           echo "Telegram notification failed (the build result is unchanged): ${err.message}"
         }
       }
+      // Agents are ephemeral: the workspace and its @tmp go with the build, after the Telegram message.
+      cleanWs(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true)
+      dir("${env.WORKSPACE}@tmp") { deleteDir() }
     }
   }
 }
