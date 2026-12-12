@@ -28,7 +28,7 @@
     "mutation": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/mutation/mutation.ts",
     "badges:ci": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/badges/jenkins.ts",
     "badges:readme": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/badges/readme.ts",
-    "audit:prod": "npm audit --omit=dev --audit-level=high",
+    "audit:prod": "npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org/",
     "sbom": "cyclonedx-npm --omit dev --output-format JSON --spec-version 1.6 --output-file sbom/sbom.cdx.json",
     "test:e2e": "npm run build && xvfb-run --auto-servernum --server-args=\"-screen 0 1280x960x24\" playwright test",
     "test:e2e:headed": "npm run build && playwright test --headed",

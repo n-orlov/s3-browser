@@ -430,7 +430,7 @@ pipeline {
               nodeSh('npm run test:coverage')
               nodeSh('npm run crap')
               nodeSh('npm run ratchet:check')
-              nodeSh('npm run audit:prod -- --registry=https://registry.npmjs.org/')
+              nodeSh('npm run audit:prod')
               try {
                 sh 'sh ci/capture.sh ci/trivy.sh ci/trivy.sh'
               } catch (err) {
