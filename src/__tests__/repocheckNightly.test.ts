@@ -90,7 +90,7 @@ const MUTATION_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noHtmlPublish (without publishHTML)": without(/ {14}publishHTML\(\[reportName: 'Mutation'[^\n]*\n[^\n]*\n/, ""),
   "Jenkinsfile.noStash (without the stash for the badge)": without(/ {14}stash name: 'mutation-results'[^\n]*\n/, ""),
   "Jenkinsfile.noUnstash (badge never fed the stash)": without("'mutation-results': '.',", ""),
-  "Jenkinsfile.noBadgeSet (badge declared but never set)": without(/ {16}badges\[line\.substring\(0, eq\)\]\.setStatus[^\n]*\n {16}badges\[line\.substring\(0, eq\)\]\.setColor[^\n]*\n/, ""),
+  "Jenkinsfile.noBadgeSet (badge declared but never set)": without(/ {18}badges\[line\.substring\(0, eq\)\]\.setStatus[^\n]*\n {18}badges\[line\.substring\(0, eq\)\]\.setColor[^\n]*\n/, ""),
   "Jenkinsfile.noMemoryCap (npm run mutation outside nodeSh)": without("nodeSh('npm run mutation')", "sh 'npm run mutation'"),
   "Jenkinsfile.wrongLabel (Mutation on amd64)": without(/(gateStage\('Mutation'\)\n\s*onAgent\(')arm64/, "$1amd64"),
   "Jenkinsfile.noBuildDay (Quality never records the weekday)": without(/ {14}env\.BUILD_DAY = [^\n]*\n/, ""),

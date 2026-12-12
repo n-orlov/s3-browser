@@ -69,6 +69,7 @@ docker run --rm --name "$PW" --network "$NET" --ipc=host --memory 3g \
   --user "$(id -u):$(id -g)" \
   -v "$PWD:/app" -v "$NPM_CACHE:/npm-cache" -w /app \
   -e HOME=/tmp/home -e npm_config_cache=/npm-cache \
+  -e npm_config_registry -e npm_config_fetch_timeout -e npm_config_fetch_retries \
   -e LOCALSTACK_ENDPOINT=http://localstack:4566 \
   -e CI="${CI:-}" \
   "$PLAYWRIGHT_IMAGE" \
