@@ -995,7 +995,7 @@ describe("every node block of the Jenkinsfile deletes its workspace (repocheck)"
     const nodes = real.match(/^\s*node\([^\n]*\) \{$/gm) ?? [];
     expect(nodes.length).toBeGreaterThanOrEqual(8);
     expect((real.match(/^\s*wipeWorkspace\(\)$/gm) ?? []).length).toBe(nodes.length);
-    expect(real).toMatch(/def wipeWorkspace\(\) \{\n  cleanWs\(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true\)\n  dir\("\$\{env\.WORKSPACE\}@tmp"\) \{ deleteDir\(\) \}/);
+    expect(real).toMatch(/def wipeWorkspace\(\) \{\n {2}cleanWs\(deleteDirs: true, disableDeferredWipeout: true, notFailBuild: true\)\n {2}dir\("\$\{env\.WORKSPACE\}@tmp"\) \{ deleteDir\(\) \}/);
   });
   it("deletes the release job's workspace in post { cleanup }", () => {
     const release = readFileSync(path.join(__dirname, "..", "..", "Jenkinsfile.release"), "utf8");
