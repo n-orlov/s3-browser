@@ -847,6 +847,70 @@ describe("the Jenkinsfile's stage bounds start once the executor is allocated, n
   });
 });
 
+/**
+ * One problem string per property of the shards' phone-refusal loop the Jenkinsfile lacks. A shard refused on a
+ * phone (its lock taken) asks again for another phone; once every phone has refused it, the exclusions are reset
+ * and the shard sleeps outside any node before it asks again, so it never asks for a label that matches no node
+ * (master #51 and #52 starved on one). It keeps asking until queueBounded's allowance ends it: no attempt cap.
+ */
+function refusalLoopProblems(jenkinsfile: string): string[] {
+  const code = codeOf(jenkinsfile);
+  const problems: string[] = [];
+  const phones = /^def e2ePhones\(\)\s*\{\s*return \[([^\]]*)\]\s*\}/m.exec(code)?.[1];
+  const count = phones ? [...phones.matchAll(/'[^']+'/g)].length : 0;
+  if (count !== 3) problems.push(`e2ePhones() names ${count} phones, expected the three (delta, hotel, bravo)`);
+  const next = blockOf(code, /^def nextPhoneExclusion\(Map phones\)\s*\{/m);
+  if (!next) problems.push("no nextPhoneExclusion(Map phones) helper");
+  const reset = blockOf(next, /\bif \(phones\.refused\.size\(\) >= e2ePhones\(\)\.size\(\)\)\s*\{/);
+  if (!/\bphones\.refused = \[\]/.test(reset)) problems.push("nextPhoneExclusion does not reset the exclusions once every phone refused the shard");
+  if (!/\bsleep\(time: \d+, unit: 'SECONDS'\)/.test(reset)) problems.push("nextPhoneExclusion does not sleep before asking every phone again");
+  // The script sandbox rejects Collection.clear() (PR-52 #1 died on it): the reset replaces the list instead.
+  if (/\.clear\(\)/.test(code)) problems.push("the Jenkinsfile calls .clear(), which the script sandbox rejects");
+  for (const name of ["e2eShard", "soakShard"]) {
+    const body = blockOf(code, new RegExp(`^def ${name}\\(int index\\)\\s*\\{`, "m"));
+    const queue = blockOf(body, /\bqueueBounded\([^\n]*\) \{(?= bounded ->)/);
+    if (/\battempt\b/.test(body)) problems.push(`${name} caps its requests for a phone at a fixed number of attempts`);
+    const loop = blockOf(queue, /\bwhile \(!ran\)\s*\{/);
+    if (!loop) problems.push(`${name} does not keep asking for a phone until it runs (while (!ran))`);
+    const nodeBody = blockOf(loop, /\bnode\("[^"]*\$\{exclude\}"\)\s*\{/);
+    if (!/\bphones\.refused << env\.NODE_NAME\b/.test(nodeBody)) problems.push(`${name} does not record the phone that refused it`);
+    if (/\bexclude\s*\+?=/.test(nodeBody) || /\bnextPhoneExclusion\(/.test(nodeBody)) problems.push(`${name} builds its exclusions (or sleeps) on a node, holding its executor`);
+    if (!/\bexclude = nextPhoneExclusion\(phones\)/.test(loop.replace(nodeBody, ""))) problems.push(`${name} does not take its next exclusions from nextPhoneExclusion outside the node`);
+  }
+  return problems;
+}
+
+const REFUSAL_FIXTURES: Record<string, string> = {
+  "Jenkinsfile.attemptCap (the old four-attempt loop)": without(
+    /(def e2eShard[\s\S]*?)while \(!ran\) \{/,
+    "$1for (int attempt = 0; attempt < 4 && !ran; attempt++) {",
+  ),
+  "Jenkinsfile.noReset (exclusions never reset)": without(/ {4}phones\.refused = \[\]\n/, ""),
+  "Jenkinsfile.noSleep (asks again at once after a full round of refusals)": without(/ {4}sleep\(time: 30, unit: 'SECONDS'\)\n/, ""),
+  "Jenkinsfile.excludeOnNode (soak exclusions built on the node)": without(
+    /(def soakShard[\s\S]*?)phones\.refused << env\.NODE_NAME\n( {8}\}\n {6}\}\n)( {6})if \(!ran\) \{\n {8}exclude = nextPhoneExclusion\(phones\)\n {6}\}\n/,
+    "$1phones.refused << env.NODE_NAME\n          exclude = nextPhoneExclusion(phones)\n$2",
+  ),
+};
+
+describe("the Jenkinsfile's shards never starve on a label no phone matches (repocheck)", () => {
+  it("has no refusal-loop problem", () => {
+    expect(refusalLoopProblems(real)).toEqual([]);
+  });
+
+  it.each(Object.entries(REFUSAL_FIXTURES))("is red for %s", (_name, fixture) => {
+    expect(refusalLoopProblems(fixture).length).toBeGreaterThan(0);
+  });
+
+  it("names the broken property in each red refusal-loop fixture", () => {
+    const [cap, reset, sleep, onNode] = Object.values(REFUSAL_FIXTURES).map((f) => refusalLoopProblems(f).join("; "));
+    expect(cap).toContain("e2eShard caps its requests for a phone");
+    expect(reset).toContain("does not reset the exclusions");
+    expect(sleep).toContain("does not sleep");
+    expect(onNode).toContain("soakShard builds its exclusions (or sleeps) on a node");
+  });
+});
+
 describe("the Jenkinsfile publishes the reports in post { always } (repocheck)", () => {
   it("has no report problem", () => {
     expect(reportProblems(real)).toEqual([]);
