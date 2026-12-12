@@ -7,6 +7,7 @@ import { readCoverageThresholds } from '../ratchet/ratchetCheck.ts';
 import {
   parseCoverageSummary,
   parseCrapSummary,
+  parseFailure,
   parseJunitTotals,
   parsePlaywrightCounts,
 } from './jobSummary.ts';
@@ -45,7 +46,11 @@ function writePage(dir: string): void {
     shard: name.slice('e2e-'.length),
     counts: load(`${name}/test-results/results.json`, parsePlaywrightCounts),
   }));
-  const html = renderSummaryPage({ quality: readQuality(), e2e, flaky: load('reports/flaky-count.txt', parseFlakyCount) });
+  const html = renderSummaryPage({
+    quality: readQuality(), e2e,
+    flaky: load('reports/flaky-count.txt', parseFlakyCount),
+    failure: load('reports/failure.txt', parseFailure),
+  });
   mkdirSync(path.join(root, dir), { recursive: true });
   writeFileSync(path.join(root, dir, 'index.html'), html);
 }

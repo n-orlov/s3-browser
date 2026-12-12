@@ -32,7 +32,7 @@ const QUALITY_ORDER: ReadonlyArray<readonly [string, RegExp]> = [
   ["crap", /nodeSh\('npm run crap'\)/],
   ["ratchet:check", /nodeSh\('npm run ratchet:check'\)/],
   ["audit:prod", /nodeSh\('npm run audit:prod'\)/],
-  ["ci/trivy.sh", /\bsh 'ci\/trivy\.sh'/],
+  ["ci/trivy.sh", /\bsh 'sh ci\/capture\.sh ci\/trivy\.sh ci\/trivy\.sh'/],
   ["build", /nodeSh\('npm run build'\)/],
   ["sbom", /nodeSh\('npm run sbom'\)/],
 ];
@@ -165,6 +165,8 @@ function laneProblems(jenkinsfile: string): string[] {
   if (!/\bdocker run\b/.test(helper)) problems.push("nodeSh does not run docker");
   if (!/(^|\s)node:22(\s|$)/m.test(helper)) problems.push("nodeSh does not use the node:22 image");
   if (!/--memory \d+[gm]\b/.test(helper)) problems.push("the Node container has no --memory cap");
+  if (!/ci\/capture\.sh "\$S3B_CMD" docker run\b/.test(helper)) problems.push("nodeSh does not capture the failing command's output with ci/capture.sh");
+  if (!/env\.GATE_STEP = cmd\b/.test(helper)) problems.push("nodeSh does not record the failing step in env.GATE_STEP");
 
   const steps = blockOf(quality, /\bsteps\s*\{/);
   const positions = QUALITY_ORDER.map(([name, re]) => ({ name, at: steps.search(re) }));
@@ -221,6 +223,7 @@ function gateProblems(jenkinsfile: string): string[] {
   const unsuccessful = blockOf(postBlock, /\bunsuccessful\s*\{/);
   if (!/\bfinishGate\('failure',/.test(unsuccessful)) problems.push("no failure status in post { unsuccessful } (FAILURE and ABORTED)");
   if (!/GATE_STAGE/.test(unsuccessful)) problems.push("the failure description does not name the failed stage");
+  if (!/GATE_STEP/.test(unsuccessful) || !/finishGate\('failure',[^\n]*\$\{failedStep\}/.test(unsuccessful)) problems.push("the failure description does not name the failed step");
   const gateSha = blockOf(code, /^def gateSha\(\)\s*\{/m);
   if (!/ci\/gate-sha\.sh/.test(gateSha)) problems.push("gateSha does not resolve the head through ci/gate-sha.sh");
   if (/HEAD\^1/.test(gateSha)) problems.push("gateSha replaces a merge head by its first parent");
@@ -469,6 +472,7 @@ const FIXTURES: Record<string, string> = {
   "Jenkinsfile.noConcurrencyGuard (without disableConcurrentBuilds)": without(/^\s*disableConcurrentBuilds\(\)\n/m, ""),
   "Jenkinsfile.noMemoryCap (without --memory)": without(/--memory 3g --memory-swap 3g/, ""),
   "Jenkinsfile.lintAfterBuild (lint moved after build)": lintAfterBuild(),
+  "Jenkinsfile.noStepRecord (nodeSh without env.GATE_STEP = cmd)": without("env.GATE_STEP = cmd", "env.GATE_STEP_UNUSED = cmd"),
 };
 
 const GATE_FIXTURES: Record<string, string> = {
@@ -476,6 +480,8 @@ const GATE_FIXTURES: Record<string, string> = {
   "Jenkinsfile.noFailurePost (without post { unsuccessful })": without(/\n {4}unsuccessful \{[\s\S]*?\n {4}\}\n/, "\n"),
   "Jenkinsfile.tokenOutside (token used outside withCredentials)": without("        sh 'git clean -ffdxq'\n", "        sh 'git clean -ffdxq'\n        sh 'curl -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com/user'\n"),
 };
+
+GATE_FIXTURES["Jenkinsfile.noGateStep (the failure description without the failed step)"] = without(/\$\{failedStep\}/, "");
 
 GATE_FIXTURES["Jenkinsfile.firstParent (gateSha takes HEAD^1 of any merge)"] = without(
   "script: 'sh ci/gate-sha.sh'",

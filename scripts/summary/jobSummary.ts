@@ -91,3 +91,18 @@ export const e2eHasFailure = (counts: E2eCounts): boolean => counts.failed > 0 |
 
 export const mark = (ok: boolean): string => (ok ? '✅' : '❌');
 export const pct = (value: number): string => `${Math.round(value * 100) / 100}%`;
+
+export interface Failure {
+  /** The failed step (the first line `failed: <step>` of reports/failure.txt); empty when the line is missing. */
+  step: string;
+  /** The rest of the file: the last lines of the step's output. */
+  excerpt: string;
+}
+
+/** Reads reports/failure.txt (written by ci/capture.sh): a `failed: <step>` line, then the output excerpt. */
+export function parseFailure(text: string): Failure {
+  const [first = '', ...rest] = text.replace(/\r\n?/g, '\n').split('\n');
+  const named = /^failed:[ \t]*(.*)$/.exec(first);
+  if (!named) return { step: '', excerpt: text.trim() };
+  return { step: named[1].trim(), excerpt: rest.join('\n').trim() };
+}

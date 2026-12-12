@@ -12,17 +12,28 @@
 // capped (the phones are 6-8 GB and run other work); the npm cache lives on the agent so a
 // build does not re-download 900 packages. Container name per build: a stage timeout that
 // kills the shell can then be cleaned up by name.
+//
+// A failing command is recorded: env.GATE_STEP names it (the gate description and the Telegram message read it) and
+// ci/capture.sh leaves reports/failure.txt (its name and the last lines of its output) for the CI summary page. The
+// first failure wins, so a later step of a post block cannot hide the one that broke the build.
 def nodeSh(String cmd) {
   withEnv(["S3B_CMD=${cmd}"]) {
-    sh '''
-      cache="${S3B_NPM_CACHE:-$HOME/.cache/s3b-npm}"
-      mkdir -p "$cache"
-      name="s3b-quality-$(printf %s "$BUILD_TAG" | tr -c 'A-Za-z0-9_.-' '-')"
-      docker run --rm --name "$name" --memory 3g --memory-swap 3g \
-        --user "$(id -u):$(id -g)" -v "$PWD:/app" -v "$cache:/npm-cache" -w /app \
-        -e HOME=/tmp/home -e npm_config_cache=/npm-cache -e CI=1 -e S3B_CMD \
-        node:22 sh -c 'mkdir -p "$HOME" && git config --global --add safe.directory /app && eval "$S3B_CMD"'
-    '''
+    try {
+      sh '''
+        cache="${S3B_NPM_CACHE:-$HOME/.cache/s3b-npm}"
+        mkdir -p "$cache"
+        name="s3b-quality-$(printf %s "$BUILD_TAG" | tr -c 'A-Za-z0-9_.-' '-')"
+        sh ci/capture.sh "$S3B_CMD" docker run --rm --name "$name" --memory 3g --memory-swap 3g \
+          --user "$(id -u):$(id -g)" -v "$PWD:/app" -v "$cache:/npm-cache" -w /app \
+          -e HOME=/tmp/home -e npm_config_cache=/npm-cache -e CI=1 -e S3B_CMD \
+          node:22 sh -c 'mkdir -p "$HOME" && git config --global --add safe.directory /app && eval "$S3B_CMD"'
+      '''
+    } catch (err) {
+      if (!env.GATE_STEP) {
+        env.GATE_STEP = cmd
+      }
+      throw err
+    }
   }
 }
 
@@ -351,7 +362,14 @@ pipeline {
               nodeSh('npm run crap')
               nodeSh('npm run ratchet:check')
               nodeSh('npm run audit:prod')
-              sh 'ci/trivy.sh'
+              try {
+                sh 'sh ci/capture.sh ci/trivy.sh ci/trivy.sh'
+              } catch (err) {
+                if (!env.GATE_STEP) {
+                  env.GATE_STEP = 'ci/trivy.sh'
+                }
+                throw err
+              }
               nodeSh('npm run build')
               nodeSh('npm run sbom')
             } finally {
@@ -698,7 +716,10 @@ pipeline {
     }
     // FAILURE, ABORTED and UNSTABLE alike: only a succeeded build may leave a green gate.
     unsuccessful {
-      script { finishGate('failure', "Build ${currentBuild.currentResult.toLowerCase()} in stage ${env.GATE_STAGE ?: 'startup'}") }
+      script {
+        String failedStep = env.GATE_STEP ? ": ${env.GATE_STEP}" : ''
+        finishGate('failure', "Build ${currentBuild.currentResult.toLowerCase()} in stage ${env.GATE_STAGE ?: 'startup'}${failedStep}")
+      }
     }
     // The Telegram message, one per build, last: cleanup runs after every other post condition, so it carries the
     // final result. A sound only for a FAILURE or ABORTED build of master or of the nightly lane; everything else
@@ -711,7 +732,7 @@ pipeline {
         try {
           node('arm64 && docker && s3-browser') {
             notifyTelegram(notifyOn: 'ALL', silent: !sound,
-                           extra: "Result: ${result} · flaky tests: ${env.FLAKY_COUNT ?: 'not measured'}" + (isNightly() ? ' · nightly (extended lane)' : ''))
+                           extra: "Result: ${result} · flaky tests: ${env.FLAKY_COUNT ?: 'not measured'}" + (result != 'SUCCESS' && env.GATE_STEP ? " · failed step: ${env.GATE_STEP}" : '') + (isNightly() ? ' · nightly (extended lane)' : ''))
           }
         } catch (err) {
           echo "Telegram notification failed (the build result is unchanged): ${err.message}"

@@ -3,13 +3,15 @@
 // pure helpers of jobSummary.ts (the report types, `COVERAGE_KEYS`, `e2eHasFailure`, `mark`, `pct`), so the page
 // and the GitHub job summaries judge the same numbers the same way. `summary.ts html` reads the report files,
 // calls `renderSummaryPage` and writes the result; the Jenkinsfile publishes it with publishHTML.
-import { COVERAGE_KEYS, e2eHasFailure, mark, pct, type E2eInput, type QualityInput } from './jobSummary.ts';
+import { COVERAGE_KEYS, e2eHasFailure, mark, pct, type E2eInput, type Failure, type QualityInput } from './jobSummary.ts';
 
 export interface SummaryPageInput {
   quality: QualityInput;
   e2e: E2eInput[];
   /** Tests that failed in one run and passed in another; `null` when no flaky-count file was produced. */
   flaky: number | null;
+  /** The failed step and its output excerpt (reports/failure.txt); absent or `null` when the build did not fail a step. */
+  failure?: Failure | null;
 }
 
 const NO_DATA = 'no data: the report file was not produced';
@@ -67,12 +69,19 @@ function flakySection(flaky: number | null): string[] {
   return section('Flaky tests', [line(flaky === 0, `${flaky} flaky test${flaky === 1 ? '' : 's'}`)]);
 }
 
+function failureSection(failure: Failure | null | undefined): string[] {
+  if (!failure) return [];
+  const step = failure.step ? failure.step : 'unknown step';
+  return section('Failure', [line(false, `failed: ${step}`), `<pre>${escapeHtml(failure.excerpt)}</pre>`]);
+}
+
 const STYLE =
   'body{font-family:sans-serif;margin:2em;max-width:60em}table{border-collapse:collapse}' +
-  'td,th{border:1px solid #ccc;padding:.3em .8em;text-align:left}.ok{color:#1a7f37}.bad{color:#cf222e}.nodata{color:#6e7781}';
+  'pre{background:#f6f8fa;padding:.8em;overflow:auto}td,th{border:1px solid #ccc;padding:.3em .8em;text-align:left}.ok{color:#1a7f37}.bad{color:#cf222e}.nodata{color:#6e7781}';
 
 export function renderSummaryPage(input: SummaryPageInput): string {
   const body = [
+    ...failureSection(input.failure),
     ...unitSection(input.quality.unit),
     ...e2eSection(input.e2e),
     ...coverageSection(input.quality),

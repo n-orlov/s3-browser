@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   parseCoverageSummary,
   parseCrapSummary,
+  parseFailure,
   parseJunitTotals,
   e2eHasFailure,
   parsePlaywrightCounts,
@@ -69,6 +70,48 @@ describe("job summary report parsers", () => {
   it("reads non-numeric report fields as 0", () => {
     expect(parseCrapSummary('{"max":"30","functions":null,"over":1e999}')).toEqual({ max: 0, functions: 0, over: 0 });
     expect(parsePlaywrightCounts('{"stats":{"expected":"7","flaky":null,"unexpected":1e999}}')).toEqual({ passed: 0, failed: 0, skipped: 0, errors: 0 });
+  });
+});
+
+describe("failure report", () => {
+  it("parseFailure splits the failed step from the output excerpt", () => {
+    expect(parseFailure("failed: npm run audit:prod\nline 1\nline 2\n")).toEqual({ step: "npm run audit:prod", excerpt: "line 1\nline 2" });
+    expect(parseFailure("failed: x\r\nboom\r\n")).toEqual({ step: "x", excerpt: "boom" });
+    expect(parseFailure("failed:\n")).toEqual({ step: "", excerpt: "" });
+    expect(parseFailure("no header\nbody\n")).toEqual({ step: "", excerpt: "no header\nbody" });
+  });
+
+  it("renders a Failure section at the top, escaped, in a <pre>; no failure means no section", () => {
+    const failure = { step: "npm run <x> & y", excerpt: '<script>alert("1")</script> & done' };
+    const html = renderSummaryPage({ quality: green, e2e: [], flaky: 0, failure });
+    expect(html).toContain("<h2>Failure</h2>");
+    expect(html).toContain("failed: npm run &lt;x&gt; &amp; y");
+    expect(html).toContain("<pre>&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt; &amp; done</pre>");
+    expect(html).not.toContain("<script>");
+    expect(html.indexOf("<h2>Failure</h2>")).toBeLessThan(html.indexOf("<h2>Unit tests</h2>"));
+    expect(renderSummaryPage({ quality: green, e2e: [], flaky: 0, failure: { step: "", excerpt: "e" } })).toContain("failed: unknown step");
+    for (const absent of [undefined, null]) {
+      expect(renderSummaryPage({ quality: green, e2e: [], flaky: 0, failure: absent })).not.toContain("Failure");
+    }
+  });
+
+  it("summary.ts html shows reports/failure.txt when it exists", () => {
+    const cli = path.resolve(__dirname, "../../scripts/summary/summary.ts");
+    const dir = mkdtempSync(path.join(tmpdir(), "summary-failure-"));
+    try {
+      writeFileSync(path.join(dir, "vitest.config.ts"), readFileSync(path.resolve(__dirname, "../../vitest.config.ts")));
+      mkdirSync(path.join(dir, "reports"));
+      const run = () => {
+        expect(spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", cli, "html", "page"], { cwd: dir, encoding: "utf8" }).status).toBe(0);
+        return readFileSync(path.join(dir, "page/index.html"), "utf8");
+      };
+      writeFileSync(path.join(dir, "reports/failure.txt"), "failed: npm run audit:prod\n3 vulnerabilities <high>\n");
+      const html = run();
+      expect(html).toContain("failed: npm run audit:prod");
+      expect(html).toContain("<pre>3 vulnerabilities &lt;high&gt;</pre>");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
