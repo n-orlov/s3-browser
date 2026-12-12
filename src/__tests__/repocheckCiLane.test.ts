@@ -859,11 +859,13 @@ function refusalLoopProblems(jenkinsfile: string): string[] {
   const phones = /^def e2ePhones\(\)\s*\{\s*return \[([^\]]*)\]\s*\}/m.exec(code)?.[1];
   const count = phones ? [...phones.matchAll(/'[^']+'/g)].length : 0;
   if (count !== 3) problems.push(`e2ePhones() names ${count} phones, expected the three (delta, hotel, bravo)`);
-  const next = blockOf(code, /^def nextPhoneExclusion\(List refused\)\s*\{/m);
-  if (!next) problems.push("no nextPhoneExclusion(List refused) helper");
-  const reset = blockOf(next, /\bif \(refused\.size\(\) >= e2ePhones\(\)\.size\(\)\)\s*\{/);
-  if (!/\brefused\.clear\(\)/.test(reset)) problems.push("nextPhoneExclusion does not reset the exclusions once every phone refused the shard");
+  const next = blockOf(code, /^def nextPhoneExclusion\(Map phones\)\s*\{/m);
+  if (!next) problems.push("no nextPhoneExclusion(Map phones) helper");
+  const reset = blockOf(next, /\bif \(phones\.refused\.size\(\) >= e2ePhones\(\)\.size\(\)\)\s*\{/);
+  if (!/\bphones\.refused = \[\]/.test(reset)) problems.push("nextPhoneExclusion does not reset the exclusions once every phone refused the shard");
   if (!/\bsleep\(time: \d+, unit: 'SECONDS'\)/.test(reset)) problems.push("nextPhoneExclusion does not sleep before asking every phone again");
+  // The script sandbox rejects Collection.clear() (PR-52 #1 died on it): the reset replaces the list instead.
+  if (/\.clear\(\)/.test(code)) problems.push("the Jenkinsfile calls .clear(), which the script sandbox rejects");
   for (const name of ["e2eShard", "soakShard"]) {
     const body = blockOf(code, new RegExp(`^def ${name}\\(int index\\)\\s*\\{`, "m"));
     const queue = blockOf(body, /\bqueueBounded\([^\n]*\) \{(?= bounded ->)/);
@@ -871,9 +873,9 @@ function refusalLoopProblems(jenkinsfile: string): string[] {
     const loop = blockOf(queue, /\bwhile \(!ran\)\s*\{/);
     if (!loop) problems.push(`${name} does not keep asking for a phone until it runs (while (!ran))`);
     const nodeBody = blockOf(loop, /\bnode\("[^"]*\$\{exclude\}"\)\s*\{/);
-    if (!/\brefused << env\.NODE_NAME\b/.test(nodeBody)) problems.push(`${name} does not record the phone that refused it`);
+    if (!/\bphones\.refused << env\.NODE_NAME\b/.test(nodeBody)) problems.push(`${name} does not record the phone that refused it`);
     if (/\bexclude\s*\+?=/.test(nodeBody) || /\bnextPhoneExclusion\(/.test(nodeBody)) problems.push(`${name} builds its exclusions (or sleeps) on a node, holding its executor`);
-    if (!/\bexclude = nextPhoneExclusion\(refused\)/.test(loop.replace(nodeBody, ""))) problems.push(`${name} does not take its next exclusions from nextPhoneExclusion outside the node`);
+    if (!/\bexclude = nextPhoneExclusion\(phones\)/.test(loop.replace(nodeBody, ""))) problems.push(`${name} does not take its next exclusions from nextPhoneExclusion outside the node`);
   }
   return problems;
 }
@@ -883,11 +885,11 @@ const REFUSAL_FIXTURES: Record<string, string> = {
     /(def e2eShard[\s\S]*?)while \(!ran\) \{/,
     "$1for (int attempt = 0; attempt < 4 && !ran; attempt++) {",
   ),
-  "Jenkinsfile.noReset (exclusions never reset)": without(/ {4}refused\.clear\(\)\n/, ""),
+  "Jenkinsfile.noReset (exclusions never reset)": without(/ {4}phones\.refused = \[\]\n/, ""),
   "Jenkinsfile.noSleep (asks again at once after a full round of refusals)": without(/ {4}sleep\(time: 30, unit: 'SECONDS'\)\n/, ""),
   "Jenkinsfile.excludeOnNode (soak exclusions built on the node)": without(
-    /(def soakShard[\s\S]*?)refused << env\.NODE_NAME\n( {8}\}\n {6}\}\n)( {6})if \(!ran\) \{\n {8}exclude = nextPhoneExclusion\(refused\)\n {6}\}\n/,
-    "$1refused << env.NODE_NAME\n          exclude = nextPhoneExclusion(refused)\n$2",
+    /(def soakShard[\s\S]*?)phones\.refused << env\.NODE_NAME\n( {8}\}\n {6}\}\n)( {6})if \(!ran\) \{\n {8}exclude = nextPhoneExclusion\(phones\)\n {6}\}\n/,
+    "$1phones.refused << env.NODE_NAME\n          exclude = nextPhoneExclusion(phones)\n$2",
   ),
 };
 

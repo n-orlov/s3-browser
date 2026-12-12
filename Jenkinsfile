@@ -206,20 +206,22 @@ def e2ePhones() {
   return ['delta', 'hotel', 'bravo']
 }
 
-// The label suffix (` && !<node>` per refused node) for a shard's next request for a phone, outside any node.
+// The label suffix (` && !<node>` per refused node) for a shard's next request for a phone, outside any node. The
+// refusals live in a map the caller holds (phones.refused): the script sandbox rejects Collection.clear(), so the
+// reset replaces the list instead (PR-52 #1 failed with RejectedAccessException on clear).
 // Once every phone has refused the shard, the exclusions would match no node at all, and a node() on such a label
 // waits in the queue forever, even after the locks free up: master #51 and #52 starved that way when another build
 // held all three phone locks (each shard was refused three times within seconds, its fourth and last request matched
 // no node, and the stage failed when queueBounded's allowance ran out, long after the other build had finished
 // green). So the refusals are forgotten instead, and the shard sleeps 30 seconds, holding no executor, before it asks
 // any phone again; it keeps asking until it gets a lock, and only queueBounded's allowance caps the waiting.
-def nextPhoneExclusion(List refused) {
-  if (refused.size() >= e2ePhones().size()) {
-    refused.clear()
+def nextPhoneExclusion(Map phones) {
+  if (phones.refused.size() >= e2ePhones().size()) {
+    phones.refused = []
     sleep(time: 30, unit: 'SECONDS')
   }
   String exclude = ''
-  for (String name : refused) {
+  for (String name : phones.refused) {
     exclude += " && !${name}"
   }
   return exclude
@@ -235,7 +237,7 @@ def nextPhoneExclusion(List refused) {
 def e2eShard(int index) {
   gateStage('E2E')
   String exclude = ''
-  List refused = []
+  Map phones = [refused: []]
   boolean ran = false
   // 20 minutes per shard on its phone (the original e2e job's bound was 40); the queue and the refusals do not count.
   queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20) { bounded ->
@@ -257,11 +259,11 @@ def e2eShard(int index) {
           }
         }
         if (!ran) {
-          refused << env.NODE_NAME
+          phones.refused << env.NODE_NAME
         }
       }
       if (!ran) {
-        exclude = nextPhoneExclusion(refused)
+        exclude = nextPhoneExclusion(phones)
       }
     }
   }
@@ -279,7 +281,7 @@ def e2eShard(int index) {
 def soakShard(int index) {
   gateStage('Soak')
   String exclude = ''
-  List refused = []
+  Map phones = [refused: []]
   boolean ran = false
   // 60 minutes per shard on its phone; the queue and the refusals do not count.
   queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60) { bounded ->
@@ -300,11 +302,11 @@ def soakShard(int index) {
           }
         }
         if (!ran) {
-          refused << env.NODE_NAME
+          phones.refused << env.NODE_NAME
         }
       }
       if (!ran) {
-        exclude = nextPhoneExclusion(refused)
+        exclude = nextPhoneExclusion(phones)
       }
     }
   }
