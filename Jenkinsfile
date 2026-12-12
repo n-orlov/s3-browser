@@ -200,20 +200,46 @@ def onAgent(String label, int minutes, Closure body) {
   }
 }
 
+// The arm64 phones with the s3-browser label, the nodes an e2e or soak shard can run on (sizes below, at e2eShard).
+// Change this list when a phone joins or leaves the label: nextPhoneExclusion only counts it.
+def e2ePhones() {
+  return ['delta', 'hotel', 'bravo']
+}
+
+// The label suffix (` && !<node>` per refused node) for a shard's next request for a phone, outside any node.
+// Once every phone has refused the shard, the exclusions would match no node at all, and a node() on such a label
+// waits in the queue forever, even after the locks free up: master #51 and #52 starved that way when another build
+// held all three phone locks (each shard was refused three times within seconds, its fourth and last request matched
+// no node, and the stage failed when queueBounded's allowance ran out, long after the other build had finished
+// green). So the refusals are forgotten instead, and the shard sleeps 30 seconds, holding no executor, before it asks
+// any phone again; it keeps asking until it gets a lock, and only queueBounded's allowance caps the waiting.
+def nextPhoneExclusion(List refused) {
+  if (refused.size() >= e2ePhones().size()) {
+    refused.clear()
+    sleep(time: 30, unit: 'SECONDS')
+  }
+  String exclude = ''
+  for (String name : refused) {
+    exclude += " && !${name}"
+  }
+  return exclude
+}
+
 // One e2e shard of three, on an arm64 phone of its own. The phones are small (delta 2 executors / 7.5 GB,
 // hotel 8 GB, bravo 6 GB) and a shard wants ~3 GB for Playwright plus 1 GB for LocalStack, so the lock admits
 // one shard per agent at a time. Waiting for that lock on a node would hold an executor and serialise two
 // shards on the same phone (delta has two executors), so a shard that finds its node's lock taken gives the
-// executor back and asks again for a node other than the ones it was refused on. The node a shard ran on is
-// kept in E2E_NODE_<i> for its cleanup. The run id scripts/e2e-docker.sh puts in its container names is
-// derived from BUILD_TAG the same way e2eShardCleanup does.
+// executor back and asks again for a node other than the ones it was refused on (nextPhoneExclusion). The node
+// a shard ran on is kept in E2E_NODE_<i> for its cleanup. The run id scripts/e2e-docker.sh puts in its container
+// names is derived from BUILD_TAG the same way e2eShardCleanup does.
 def e2eShard(int index) {
   gateStage('E2E')
   String exclude = ''
+  List refused = []
   boolean ran = false
   // 20 minutes per shard on its phone (the original e2e job's bound was 40); the queue and the refusals do not count.
   queueBounded('free arm64 phone for E2E shard ' + index + '/3', 20) { bounded ->
-    for (int attempt = 0; attempt < 4 && !ran; attempt++) {
+    while (!ran) {
       node("arm64 && docker && s3-browser${exclude}") {
         lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
           ran = true
@@ -231,8 +257,11 @@ def e2eShard(int index) {
           }
         }
         if (!ran) {
-          exclude += " && !${env.NODE_NAME}"
+          refused << env.NODE_NAME
         }
+      }
+      if (!ran) {
+        exclude = nextPhoneExclusion(refused)
       }
     }
   }
@@ -241,7 +270,7 @@ def e2eShard(int index) {
   }
 }
 
-// One soak shard of three: the e2e suite with every test repeated three times (`--repeat-each=3`), on an arm64 phone of its own under the same per-node lock and node-refusal loop as e2eShard. Retries stay 0,
+// One soak shard of three: the e2e suite with every test repeated three times (`--repeat-each=3`), on an arm64 phone of its own under the same per-node lock and node-refusal loop (nextPhoneExclusion) as e2eShard. Retries stay 0,
 // so a test that fails in even one repeat fails the shard. Whatever the outcome, the
 // shard's results are stashed for the pipeline's post { always }, which runs ci/mark-flaky.mjs over all three shards'
 // JSON reports at once (--shard spreads the repeats of a test over the shards, so one shard's report cannot show a
@@ -250,10 +279,11 @@ def e2eShard(int index) {
 def soakShard(int index) {
   gateStage('Soak')
   String exclude = ''
+  List refused = []
   boolean ran = false
   // 60 minutes per shard on its phone; the queue and the refusals do not count.
   queueBounded('free arm64 phone for Soak shard ' + index + '/3', 60) { bounded ->
-    for (int attempt = 0; attempt < 4 && !ran; attempt++) {
+    while (!ran) {
       node("arm64 && docker && s3-browser${exclude}") {
         lock(resource: "s3b-e2e-${env.NODE_NAME}", skipIfLocked: true) {
           ran = true
@@ -270,8 +300,11 @@ def soakShard(int index) {
           }
         }
         if (!ran) {
-          exclude += " && !${env.NODE_NAME}"
+          refused << env.NODE_NAME
         }
+      }
+      if (!ran) {
+        exclude = nextPhoneExclusion(refused)
       }
     }
   }
